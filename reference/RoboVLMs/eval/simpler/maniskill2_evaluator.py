@@ -39,6 +39,7 @@ def run_maniskill2_eval_single_episode(
     enable_raytracing=True,
     additional_env_save_tags=None,
     logging_dir="./results_V2",
+    no_video=False,
 ):
     if additional_env_build_kwargs is None:
         additional_env_build_kwargs = {}
@@ -184,7 +185,12 @@ def run_maniskill2_eval_single_episode(
     r, p, y = quat2euler(robot_init_quat)
     video_path = f"{ckpt_path_basename}/{scene_name}/{control_mode}/{env_save_name}/rob_{robot_init_x}_{robot_init_y}_rot_{r:.3f}_{p:.3f}_{y:.3f}_rgb_overlay_{rgb_overlay_path_str}/{video_name}"
     video_path = os.path.join(logging_dir, video_path)
-    write_video(video_path, images, fps=5)
+
+    # save video only if not disabled
+    if not no_video:
+        write_video(video_path, images, fps=5)
+    else:
+        print(f"[no-video mode] Skipping video save for {success} episode")
 
     # save action trajectory
     # action_path = video_path.replace(".mp4", ".png")
@@ -225,6 +231,7 @@ def maniskill2_evaluator(model, args):
                     additional_env_save_tags=args.additional_env_save_tags,
                     obs_camera_name=args.obs_camera_name,
                     logging_dir=args.logging_dir,
+                    no_video=getattr(args, 'no_video', False),
                 )
                 if args.obj_variation_mode == "xy":
                     for obj_init_x in args.obj_init_xs:

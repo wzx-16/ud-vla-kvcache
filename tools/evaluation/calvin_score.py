@@ -3,8 +3,9 @@ import json
 import numpy as np
 
 # corresponding to the evaluation results saved
-exp_name = 'univla_calvin_abcd_video'
-path = f'/share/project/yuqi.wang/UniVLA/logs/calvin_exp_main/{exp_name}/eval'
+exp_name = 'univla_calvin_abcd_video_self_train'
+# path = f'/share/project/yuqi.wang/UniVLA/logs/calvin_exp_main/{exp_name}/eval'
+path = '/mnt/storage/users/liangyiwen/projects/UD-VLA-fix-attn/calvin_eval_fix_attn_bsline/18000/eval_20260611_2028'
 
 def compute_average_scores(path, num_files=8):
     # Initialize accumulators
@@ -38,4 +39,4 @@ def compute_average_scores(path, num_files=8):
         'chain_sr': avg_chain_sr
     }
 
-results = compute_average_scores(path)
+results = compute_average_scores(path, 2)

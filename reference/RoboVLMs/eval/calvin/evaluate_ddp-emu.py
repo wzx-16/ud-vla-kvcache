@@ -25,6 +25,8 @@ import copy
 from tqdm.auto import tqdm
 import sys
 import os
+os.environ["PYOPENGL_PLATFORM"] = "osmesa"
+os.environ.pop("DISPLAY", None)
 import hydra
 from omegaconf import OmegaConf
 from termcolor import colored
@@ -67,6 +69,7 @@ ACT_CHUNK = 10
 EP_LEN = 360 // ACT_CHUNK 
 # NUM_SEQUENCES = 1000
 NUM_SEQUENCES = 500
+DEBUG_SEQ_INDICES = [11,9]  # hardcoded: only run these sequences
 def world_info_from_env():
     local_rank = 0
     for v in (
@@ -113,7 +116,8 @@ def evaluate_policy(
 ):
     """Run this function to evaluate a model on the CALVIN challenge."""
     ### hard code the conf_dir
-    conf_dir = Path("./calvin/calvin_models") / "conf"
+    # conf_dir = Path("./calvin/calvin_models") / "conf"
+    conf_dir = Path("/mnt/storage/users/liangyiwen/projects/UD-VLA/reference/RoboVLMs/calvin/calvin_models") / "conf"
     ### 
 
     task_cfg = OmegaConf.load(
@@ -135,6 +139,8 @@ def evaluate_policy(
     with open("configs/data/calvin/eval_sequences.json", "r") as f:
         eval_sequences = json.load(f)
     eval_sequences = eval_sequences[:NUM_SEQUENCES]
+    # if DEBUG_SEQ_INDICES:
+    #     eval_sequences = [seq for i, seq in enumerate(eval_sequences) if i in DEBUG_SEQ_INDICES]
     eval_sequences = eval_sequences[rank::world_size]
     results = []
 
@@ -283,7 +289,7 @@ def evaluate_policy_ddp(
 def evaluate_sequence(
     env,
     model,
-    task_checker,
+    task_checker,  # 任务成功判定器，检查动作是否完成任务
     initial_state,
     eval_sequence,
     val_annotations,
@@ -352,7 +358,7 @@ def rollout(
         lang_annotation = val_annotations[sequence_i][subtask_i]
     else:
         lang_annotation = val_annotations[subtask][0]
-    model.reset()
+    model.reset()  # 清空历史状态、动作历史。  每一个task都需要重新缓存！ 
     start_info = env.get_info()
     # from time import time
     # print("EP_LEN:",EP_LEN)
@@ -480,7 +486,7 @@ def main():
     env = make_env(args.dataset_path)
 
     if args.evla_i2ia:
-        model = EmuVLAModel_i_ia(
+        model = EmuVLAModel_i_ia(  # 先生成图像(747 tokens)，再生成动作(70 tokens)
             emu_hub=args.emu_hub,
             vq_hub=args.vq_hub,
             vision_hub=args.vision_hub,
@@ -493,7 +499,7 @@ def main():
             action_chunk=args.action_chunk
         )
     elif args.evla_i2aia:
-        model = EmuVLAModel_i_aia(
+        model = EmuVLAModel_i_aia(  # i-aia 模式，可生成多个动作序列
             emu_hub=args.emu_hub,
             vq_hub=args.vq_hub,
             vision_hub=args.vision_hub,
@@ -513,7 +519,7 @@ def main():
             steps=args.steps
             )
     elif args.dis_i2a_2stage:
-        model = EmuVLAModel_i_ia_dis_2stage(
+        model = EmuVLAModel_i_ia_dis_2stage(  # 先去噪图像(64步)，再去噪动作(28步)
             emu_hub=args.emu_hub,
             vq_hub=args.vq_hub,
             vision_hub=args.vision_hub,
@@ -565,7 +571,8 @@ def main():
     # gather results
     with open("configs/data/calvin/eval_sequences.json", "r") as f:
         eval_sequences = json.load(f)
-    eval_sequences = eval_sequences[:NUM_SEQUENCES]
+    # eval_sequences = eval_sequences[:NUM_SEQUENCES]
+    eval_sequences = eval_sequences[12:16]
     eval_sequences = eval_sequences[args.rank :: args.world_size]
     print_and_save(results, eval_sequences, result_path, None)
     

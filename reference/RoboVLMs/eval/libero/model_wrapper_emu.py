@@ -423,7 +423,7 @@ class EmuVLAModel_i_ia_dis(EmuVLAModel):
             self.add_image(pos_inputs)
             
             #
-            history = self.get_history()
+            history = self.get_history() # 图片的
             action_history = self.get_action_history()
 
             #
@@ -444,7 +444,7 @@ class EmuVLAModel_i_ia_dis(EmuVLAModel):
                 img_token_type_ids = history[i]['token_type_ids']
                 img_attention_mask = history[i]['attention_mask']
                 if i==0 :#i2ia 
-                    img_input_ids=img_input_ids[:,:-1]
+                    img_input_ids=img_input_ids[:,:-1] # 去掉EoI
                     img_token_type_ids=img_token_type_ids[:,:-1]
                     img_attention_mask=img_attention_mask[:,:-1]
 
@@ -466,7 +466,7 @@ class EmuVLAModel_i_ia_dis(EmuVLAModel):
                     all_attention_mask.extend([img_attention_mask, act_attention_mask])
                 else:
                     # 若没有对应的动作，添加图像数据
-                    all_input_ids.append(img_input_ids)
+                    all_input_ids.append(img_input_ids) # text + image
                     all_token_type_ids.append(img_token_type_ids)
                     all_attention_mask.append(img_attention_mask)
             # all_input_ids.append(img_input_ids)
@@ -489,7 +489,7 @@ class EmuVLAModel_i_ia_dis(EmuVLAModel):
         if self.use_fast: 
             last_token_id = self.tokenizer.pad_token_id - 1#150618->151642
             # allowed_token_ids = list(range(last_token_id - self.action_tokenizer.vocab_size, last_token_id + 1)) + [self.eoa_token_id]
-            allowed_action_token_ids=list(range(last_token_id - self.action_tokenizer.vocab_size, last_token_id + 1)) + [self.eoa_token_id]
+            allowed_action_token_ids=list(range(last_token_id - self.action_tokenizer.vocab_size, last_token_id + 1)) + [self.eoa_token_id] # 1026
             # allowed_image_token_ids = list(range(self.tokenizer.pad_token_id+1 , self.tokenizer.pad_token_id+1 + 32768))+\
             # [self.boi_token_id,self.eoi_token_id,self.img_token_id,self.eof_token_id]+\
             # [16, 9, 15,17, 20]
@@ -528,7 +528,7 @@ class EmuVLAModel_i_ia_dis(EmuVLAModel):
                 total_steps=self.steps
                 # eoa_index=None
                 for step in range(total_steps):
-                    ratio = 1.0 * (step + 1) / total_steps
+                    ratio = 1.0 * (step + 1) / total_steps # 从0到1 
                     input_ids, input_ids_gen, temperature, sampled_ids = denoise(
                         self.model, 
                         input_ids, 
@@ -756,7 +756,7 @@ def denoise(
         allowed_image_token_ids_tensor = torch.tensor(allowed_image_token_ids, device=logits.device)  # (vocab_size, )
         mask[:,:,allowed_image_token_ids_tensor]=0
         logits[:,:-max_action_len,:] += mask
-    probs = logits.softmax(dim=-1)
+    probs = logits.softmax(dim=-1) # 只允许采样图像和动作区域
     sampled = probs.reshape(-1, logits.size(-1))#(b*seq,vocabsize)
     top_k=None
     if top_k is not None:
@@ -1011,7 +1011,7 @@ def make_mask(input_ids, mask_token_id,mask_begin=151852,mask_end=151853,new_act
     # print("is_mask:",is_mask)
     mask_inputs=torch.full_like(input_ids,mask_token_id)
     mask_inputs=torch.where(is_mask,mask_inputs,input_ids)
-    mask_action=torch.full((1, new_action_len-1),mask_token_id)
+    mask_action=torch.full((1, new_action_len-1),mask_token_id) # action长度为什么是70？ 
     mask_inputs=torch.cat([mask_inputs,mask_action],dim=1)
     # print("mask_inputs:",mask_inputs)
     return mask_inputs

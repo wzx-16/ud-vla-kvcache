@@ -7,8 +7,8 @@ import sys
 import argparse
 import json
 # Project-specific paths
-PROJECT_ROOT = "/data/user/wsong890/user68/project/"
-sys.path.append(f"{PROJECT_ROOT}/UniVLA")
+PROJECT_ROOT = "/mnt/storage/users/liangyiwen/projects"
+sys.path.append(f"{PROJECT_ROOT}/UD-VLA")
 
 # Import normalization utility
 from train.dataset.normalize_pi0 import RunningStats, save
@@ -29,7 +29,7 @@ def main(dataset_path, output_path, normalizer_path, output_filename):
 
     print("Loading scenes from:", language_dir)
     for scene in tqdm(os.listdir(language_dir)):
-        if not scene.startswith("libero_10"):
+        if not scene.startswith("libero_goal"):
             print(f"Skipping scene: {scene}")
             continue
         instr_file = osp.join(language_dir, scene, "instruction.txt")
@@ -75,28 +75,36 @@ def main(dataset_path, output_path, normalizer_path, output_filename):
         raise ValueError("No valid scenes found. Check your dataset path.")
 
     # # === Normalize actions ===
-    # normalizer = RunningStats()
-    # action_data = np.concatenate([scene["action"] for scene in result_file])
-    # normalizer.update(action_data)
-    # stats = normalizer.get_statistics()
+    normalizer = RunningStats()
+    action_data = np.concatenate([scene["action"] for scene in result_file])
+    normalizer.update(action_data)
+    stats = normalizer.get_statistics()
 
-    # print("Mean:", stats.mean)
-    # print("Std:", stats.std)
-    # print("Q01:", stats.q01)
-    # print("Q99:", stats.q99)
-    # json.dump(stats, open("/data/user/wsong890/user68/project/UniVLA/configs/normalizer_libero/norm_stats.json", "w"))
+    print("Mean:", stats.mean)
+    print("Std:", stats.std)
+    print("Q01:", stats.q01)
+    print("Q99:", stats.q99)
+    # json.dump(stats, open("/mnt/storage/users/liangyiwen/projects/UD-VLA/configs/normalizer_libero_spatial/norm_stats.json", "w"))
+    # save("configs/normalizer_libero_spatial", {"libero": stats})
+    with open("configs/normalizer_libero_goal/norm_stats.json", "w") as f:
+        json.dump({
+            "q01": stats.q01.tolist(),
+            "q99": stats.q99.tolist(),
+            "mean": stats.mean.tolist(),
+            "std": stats.std.tolist()
+        }, f)
 
-    # for scene in result_file:
-    #     action = scene["action"]
-    #     # Normalize to [-1, 1] using Q01 and Q99 as bounds
-    #     normalized = 2 * (action - stats.q01) / (stats.q99 - stats.q01 + 1e-8) - 1
-    #     scene["action"] = np.clip(normalized, -1, 1)
-    stats = json.load(open("/data/user/wsong890/user68/project/UniVLA/configs/normalizer_libero/norm_stats.json"))["norm_stats"]["libero"]
     for scene in result_file:
         action = scene["action"]
         # Normalize to [-1, 1] using Q01 and Q99 as bounds
-        normalized = 2 * (action - np.array(stats["q01"])) / (np.array(stats["q99"]) - np.array(stats["q01"]) + 1e-8) - 1
+        normalized = 2 * (action - stats.q01) / (stats.q99 - stats.q01 + 1e-8) - 1
         scene["action"] = np.clip(normalized, -1, 1)
+    # stats = json.load(open("/data/user/wsong890/user68/project/UniVLA/configs/normalizer_libero/norm_stats.json"))["norm_stats"]["libero"]
+    # for scene in result_file:
+    #     action = scene["action"]
+    #     # Normalize to [-1, 1] using Q01 and Q99 as bounds
+    #     normalized = 2 * (action - np.array(stats["q01"])) / (np.array(stats["q99"]) - np.array(stats["q01"]) + 1e-8) - 1
+    #     scene["action"] = np.clip(normalized, -1, 1)
     # === Save normalized dataset ===
     output_file = osp.join(output_path, output_filename)
     with open(output_file, "wb") as f:
@@ -110,8 +118,8 @@ def main(dataset_path, output_path, normalizer_path, output_filename):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Normalize Libero dataset action values.")
-    parser.add_argument("--dataset_path", type=str, default="/share/user/iperror/data/univla/processed_data", help="Root path to dataset.")
-    parser.add_argument("--output_path", type=str, default="/share/user/iperror/data/univla/processed_data/meta", help="Path to save normalized data.")
+    parser.add_argument("--dataset_path", type=str, default="/mnt/storage/users/liangyiwen/projects/UD-VLA/processed_data", help="Root path to dataset.")
+    parser.add_argument("--output_path", type=str, default="/mnt/storage/users/liangyiwen/projects/UD-VLA/processed_data/meta", help="Path to save normalized data.")
     parser.add_argument("--normalizer_path", type=str, default="configs/normalizer_libero_10", help="Path to save normalization stats.")
     parser.add_argument("--output_filename", type=str, default="libero_10_norm_all.pkl", help="Filename for normalized pickle output.")
     args = parser.parse_args()

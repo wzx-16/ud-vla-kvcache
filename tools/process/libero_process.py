@@ -4,17 +4,17 @@ from PIL import Image
 import os
 from tqdm import tqdm  
 import tensorflow as tf
-os.environ['CUDA_VISIBLE_DEVICES'] = '-1'
+os.environ['CUDA_VISIBLE_DEVICES'] = '5'
 
 # Load the dataset, specify the data directory
-sub_dataname = 'libero_spatial_no_noops' # options: libero_goal_no_noops, libero_object_no_noops, libero_spatial_no_noops
-dataset_dirs = f"/data/user/wsong890/user68/project/openvla-consitent/modified_libero_rlds/{sub_dataname}/1.0.0"
+sub_dataname = 'libero_10_no_noops' # options: libero_goal_no_noops, libero_object_no_noops, libero_spatial_no_noops
+dataset_dirs = f"/mnt/storage/users/liangyiwen/datasets/modified_libero_rlds/{sub_dataname}/1.0.0"
 builder = tfds.builder_from_directory(dataset_dirs)
 
 ds_all_dict = builder.as_dataset(split="train")
 
 # Set the output directory for processed data
-base_output_dir = "/share/user/iperror/data/univla/processed_data/libero_all"
+base_output_dir = "/mnt/storage/users/liangyiwen/projects/UD-VLA/processed_data/libero_all"
 os.makedirs(base_output_dir, exist_ok=True)
 
 count = 0

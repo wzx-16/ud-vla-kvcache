@@ -4,3 +4,14 @@ __pycache__/
 *$py.class
 wandb/
 reference/RoboVLMs/calvin/
+logs/
+pretrain/
+processed_data/
+calvin_*/
+.vscode/
+.claude/
+reference/RoboVLMs/LIBERO/
+reference/RoboVLMs/cache/
+reference/RoboVLMs/log/
+reference/RoboVLMs/real_inpainting/
+reference/LIBERO

@@ -1,4 +1,8 @@
 # # FROM https://github.com/simpler-env/SimplerEnv?tab=readme-ov-file#installation
+# import os
+# os.environ["PYOPENGL_PLATFORM"] = "osmesa"
+# os.environ["LIBGL_ALWAYS_SOFTWARE"] = "1"
+
 import site
 site.main()
 import simpler_env

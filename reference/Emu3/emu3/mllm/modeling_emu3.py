@@ -211,6 +211,133 @@ def build_blockwise_attn_mask(
         bias = bias.masked_fill(bias.bool(), float("-inf"))
         return bias
 
+def build_blockwise_attn_mask_v3(
+    sequence: torch.Tensor,  # [B, L]
+    boi_token_id: int = 151852,
+    eoi_token_id: int = 151853,
+    boa_token_id: int = 151844,
+    eoa_token_id: int = 151845,
+    pad_token_id: int = 151643,
+    include_boundary_as_image: bool = True,
+    return_bool_mask: bool = True,
+    past_key_values_length: int = 0,
+):
+    B, L = sequence.shape
+    device = sequence.device
+    P = int(past_key_values_length)
+
+    is_pad = sequence == pad_token_id
+    nonpad = ~is_pad
+
+    # ------------------------------------------------------------
+    # 1. 向量化提取边界位置（精确匹配第一个 BOI 和第一个 BOA）
+    # ------------------------------------------------------------
+    has_valid_tokens = nonpad.any(dim=-1)
+
+    boi_mask = sequence == boi_token_id
+    boa_mask = sequence == boa_token_id
+
+    # 鲁棒性检查：确保每个有效样本中至少包含一个 BOI 和一个 BOA
+    if has_valid_tokens.any():
+        if not boi_mask.any(dim=-1)[has_valid_tokens].all():
+            seq = sequence[has_valid_tokens][0]
+            print(f"[DEBUG] BOI check failed. sequence shape: {sequence.shape}")
+            print(f"[DEBUG] BOI check failed. sequence[0, :50]: {seq[:50].tolist()}")
+            print(f"[DEBUG] BOI check failed. sequence[0, -817:]: {seq[-817:].tolist()}")
+            print(f"[DEBUG] BOI check failed. sequence size: {seq.size()}")
+            raise ValueError("Cannot find BOI token in some valid sequences.")
+
+    # torch.argmax 在遇到多个 True 时，会顺理成章地返回【第一个】（最早的）索引
+    text_end = torch.argmax(boi_mask.to(torch.uint8), dim=-1, keepdim=True)  # [B, 1]
+    action_start = torch.argmax(
+        boa_mask.to(torch.uint8), dim=-1, keepdim=True
+    )  # [B, 1]
+
+    # 验证图像区间合法性
+    image_len = action_start - text_end
+    if has_valid_tokens.any():
+        if (image_len[has_valid_tokens] <= 0).any():
+            raise ValueError(
+                f"Invalid image region: action_start ({action_start}) <= text_end ({text_end})"
+            )
+        if (image_len[has_valid_tokens] % 2 != 0).any():
+            raise ValueError("Image region length should be even.")
+
+    image_mid = text_end + image_len // 2
+
+    # ------------------------------------------------------------
+    # 2. 巧用广播机制构建 Block 划分（不受后续多余 boi 干扰）
+    # ------------------------------------------------------------
+    # 构造坐标网格 [1, L]
+    pos_indices = torch.arange(L, device=device).unsqueeze(0)
+
+    # 严格基于“最早的 BOI”和“BOA”切分出四个绝对物理区间
+    is_block1 = (pos_indices >= 0) & (pos_indices < text_end)
+    is_block2 = (pos_indices >= text_end) & (pos_indices < image_mid)
+    is_block3 = (pos_indices >= image_mid) & (pos_indices < action_start)
+    is_block4 = (pos_indices >= action_start) & (pos_indices < L)
+
+    # 通过布尔矩阵乘算，一气呵成生成全局 block 属性
+    block_id = (
+        (is_block1 * 1) + (is_block2 * 2) + (is_block3 * 3) + (is_block4 * 4)
+    )
+    block_type = (is_block1 * 0) + ((is_block2 | is_block3) * 1) + (is_block4 * 2)
+
+    # 擦除 PAD 区域的属性标识
+    block_id = torch.where(nonpad, block_id, 0)
+    block_type = torch.where(nonpad, block_type, -1)
+
+    # ------------------------------------------------------------
+    # 3. 构造 Attention Mask
+    # ------------------------------------------------------------
+    query_block, key_block = block_id.unsqueeze(-1), block_id.unsqueeze(1)
+    query_type = block_type.unsqueeze(-1)
+    nonpad_cols = nonpad.unsqueeze(1)
+
+    same_block = (query_block == key_block) & (query_block > 0)
+    prev_block = (key_block < query_block) & (key_block > 0)
+
+    tril = torch.tril(torch.ones((L, L), dtype=torch.bool, device=device))[
+        None, :, :
+    ]
+    same_text_causal = same_block & (query_type == 0) & tril
+    same_image_action_bidir = same_block & (
+        (query_type == 1) | (query_type == 2)
+    )
+
+    allowed_cur = (
+        same_text_causal | same_image_action_bidir | prev_block
+    ) & nonpad_cols
+
+    # 规避 PAD query 导致的 Softmax NaN
+    pad_rows = is_pad.unsqueeze(-1)
+    allowed_cur = torch.where(pad_rows, nonpad_cols, allowed_cur)
+
+    # 最终防御性检查
+    bad_rows = (~allowed_cur.any(dim=-1)) & nonpad
+    if bad_rows.any():
+        b_idx, q_idx = torch.where(bad_rows)
+        raise RuntimeError(
+            f"Non-pad query rows are fully blocked. num_bad={bad_rows.sum().item()}..."
+        )
+
+    # ------------------------------------------------------------
+    # 4. Past KV 拼接与输出
+    # ------------------------------------------------------------
+    if P > 0:
+        allowed_past = torch.ones((B, L, P), dtype=torch.bool, device=device)
+        allowed_full = torch.cat([allowed_past, allowed_cur], dim=-1)
+    else:
+        allowed_full = allowed_cur
+
+    mask4d = allowed_full.unsqueeze(1)
+
+    if return_bool_mask:
+        return mask4d
+    else:
+        return (~mask4d).to(torch.float32).masked_fill_((~mask4d), float("-inf"))
+
+
 def build_blockwise_causal_attn_mask(
     token_levels: torch.Tensor,        # [B, L] -1:pad, 0:text, >0:img/action
     past_key_values_length: int = 0,
@@ -1288,7 +1415,7 @@ class Emu3Model(Emu3PreTrainedModel):
             if attention_mask is not None and len(attention_mask.shape) == 4:
                 attention_mask = attention_mask
             else:
-                attention_mask = build_blockwise_attn_mask(
+                attention_mask = build_blockwise_attn_mask_v3(
                     input_ids,
                     boi_token_id=151852,
                     eoi_token_id=151853,

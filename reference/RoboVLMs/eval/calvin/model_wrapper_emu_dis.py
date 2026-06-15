@@ -5,6 +5,14 @@ import torch
 from PIL import Image
 from typing import Literal
 import numpy as np
+if not hasattr(np, 'float'):
+    np.float = float
+if not hasattr(np, 'int'):
+    np.int = int
+if not hasattr(np, 'bool'):
+    np.bool = bool
+if not hasattr(np, 'object'):
+    np.object = object
 import functools
 
 from lightning.pytorch.trainer import Trainer
@@ -55,7 +63,7 @@ class ActionIDConstraintLogitsProcessor(LogitsProcessor):
         scores[~mask] = -float("inf")
         return scores
 
-class EmuVLAModel:
+class EmuVLAModel:   # 输出仅action, 标准自回归生成
     def __init__(self,emu_hub,vq_hub,vision_hub,device,raw_calvin=True,use_jacobi_generate=False):
         self.emu_hub = emu_hub
         self.vq_hub = vq_hub
@@ -174,9 +182,9 @@ class EmuVLAModel:
 
         # fast tokenization
         if self.normalize_action:
-            fast_path = '/data/user/wsong890/user68/cjy/Unified-Diffusion-VLA/pretrain/fast_calvin_abcd_a10_s50'
+            fast_path = '/mnt/storage/users/liangyiwen/projects/UD-VLA/pretrain/fast_calvin_abcd_a10_s50'
         else:
-            fast_path = "/data/user/wsong890/user68/cjy/Unified-Diffusion-VLA/pretrain/fast_calvin_abcd_a10_s50"
+            fast_path = "/mnt/storage/users/liangyiwen/projects/UD-VLA/pretrain/fast_calvin_abcd_a10_s50"
 
         self.action_tokenizer = AutoProcessor.from_pretrained(fast_path, trust_remote_code=True)
 
@@ -217,7 +225,6 @@ class EmuVLAModel:
 
         video_code = image_code.unsqueeze(1)
         gripper_code = gripper_code.unsqueeze(1) if self.use_gripper else None
-
         text_prompt = [self.tokenizer.bos_token + prompt]
         text_tokens = self.processor.tokenizer(text_prompt)
         text_tokens = BatchFeature(data={**text_tokens}, tensor_type='pt')
@@ -235,7 +242,6 @@ class EmuVLAModel:
         if self.video_mode:
             # print("pos_inputs:", pos_inputs)
             self.add_image(pos_inputs)
-            
             # 获取历史图像和动作
             history = self.get_history()
             action_history = self.get_action_history()
@@ -600,7 +606,7 @@ class EmuVLAModel_i_ia_dis(EmuVLAModel):
                     mode='VLA_Video',
                     padding="longest",
                 )
-            pos_inputs = self.processor.video_process(text=prompt, video_tokens=video_code, gripper_tokens=gripper_code ,context_frames=self.context_frames, frames = self.predict_frames, return_tensors="pt", **kwargs)
+            pos_inputs = self.processor.video_process(text=prompt, video_tokens=video_code, gripper_tokens=gripper_code ,context_frames=self.context_frames, frames = self.predict_frames, return_tensors="pt", **kwargs) # 我还是没懂，这里的video和grip是怎么拼接起来的？  
         else:
             pos_inputs = self.processor.video_process(text=prompt, video_tokens=video_code, gripper_tokens=gripper_code ,context_frames=self.context_frames, frames = self.predict_frames, return_tensors="pt", **self.kwargs)
             neg_inputs = self.processor.video_process(text=neg_prompt, video_tokens=video_code, gripper_tokens=gripper_code, context_frames=self.context_frames, frames = self.predict_frames, return_tensors="pt",**self.kwargs)
@@ -689,21 +695,18 @@ class EmuVLAModel_i_ia_dis(EmuVLAModel):
             uncond_input_ids = None
             mask_token_id=151848
             top_k=None
-            input_ids_gen = make_mask(history[0]['input_ids'], mask_token_id,mask_begin=151852,mask_end=151853,new_action_len=70).to(self.device)
+            input_ids_gen = make_mask(history[0]['input_ids'], mask_token_id,mask_begin=151852,mask_end=151853,new_action_len=70).to(self.device)  # 图像部分全部都mask! 
             # print("input_ids.shape:",final_inputs['input_ids'].shape)
             # print("input_ids_gen.shape:",input_ids_gen.shape)
             input_ids=final_inputs['input_ids'].to(self.device)
             input_ids=torch.cat([input_ids,input_ids_gen],dim=1).to(self.device)
 
-            generator = torch.Generator(device=self.device).manual_seed(42)
-
-            
             with torch.no_grad():
-            
-                    # print("not use vllm")
-                    # print("final_inputs.input_ids:", final_inputs.input_ids)
-                    # print("final_inputs.attention_mask:", final_inputs.attention_mask)
-                    #记录时间 
+                generator = torch.Generator(device=self.device).manual_seed(42)
+                # print("not use vllm")
+                # print("final_inputs.input_ids:", final_inputs.input_ids)
+                # print("final_inputs.attention_mask:", final_inputs.attention_mask)
+                #记录时间 
                 start = time.perf_counter()
                 total_steps=self.steps
                 eoa_index=None
@@ -876,11 +879,12 @@ def denoise(
         # input_ids_gen[:,eoa_index_tuple[1][0]+1:]=mask_token_id
         eoa_index=eoa_index_tuple[1][0]
         # print("-seq_len+eoa_index+1:",-seq_len+eoa_index+1)
-        input_ids[:,-seq_len+eoa_index+1:]=mask_token_id
+        if eoa_index < seq_len - 1:
+            input_ids[:,-seq_len+eoa_index+1:]=mask_token_id
         
 
     logits = forward(model, input_ids, attention_mask=attention_mask)
-    logits = logits[:, -(seq_len + 1):-1, :]
+    logits = logits[:, -(seq_len + 1):-1, :]  # [1, 817, 184622]  不需要考虑前面的无噪image
     # print("logits.shape:", logits.shape)
     if allowed_action_token_ids is not None:
         mask = torch.full_like(logits[:,-70:,:], float('-inf'))
@@ -904,7 +908,7 @@ def denoise(
     else:
         sampled_ids = torch.multinomial(sampled, 1, generator=generator)[:, 0].view(*logits.shape[:-1])
 
-    unknown_map = input_ids_gen == mask_token_id
+    unknown_map = input_ids_gen == mask_token_id  # 找出哪些被mask的？ 
     # print("eoa_index:",eoa_index)
     # if eoa_index is not None:
     #     # print("unknown_map.shape:",unknown_map.shape)
@@ -1024,7 +1028,8 @@ def denoise_action(
         # input_ids_gen[:,eoa_index_tuple[1][0]+1:]=mask_token_id
         eoa_index=eoa_index_tuple[1][0]
         # print("-seq_len+eoa_index+1:",-seq_len+eoa_index+1)
-        input_ids[:,-seq_len+eoa_index+1:]=mask_token_id
+        if eoa_index < seq_len - 1:
+            input_ids[:,-seq_len+eoa_index+1:]=mask_token_id
         
 
     logits = forward(model, input_ids, attention_mask=attention_mask)
@@ -1457,7 +1462,7 @@ class EmuVLAModel_i_ia_dis_2stage(EmuVLAModel):
                 eoa_index=None
                 input_ids_gen = make_mask_image(history[0]['input_ids'], mask_token_id,mask_begin=151852,mask_end=151853).to(self.device)
                 # print("input_ids_gen,shape:",input_ids_gen.shape)
-                input_ids=torch.cat([input_ids,input_ids_gen],dim=1).to(self.device)
+                input_ids=torch.cat([input_ids,input_ids_gen],dim=1).to(self.device)  # 
                 for step in range(iamge_steps):
                     ratio = 1.0 * (step + 1) / iamge_steps
                     noise_schedule = mask_schedule

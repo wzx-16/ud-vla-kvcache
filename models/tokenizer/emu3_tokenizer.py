@@ -238,17 +238,17 @@ data_config = {
         'min_pixels': 128 * 128,
         'interval': 1,
         'SIZE': (200, 200),
-        'VIDEO_ROOT': '/share/user/iperror/data/univla/processed_data/libero_all',
-        'VIDEO_CODES_SAVE': '/share/user/iperror/data/univla/processed_data/libero_all_codes_200',
-        'VIDEO_RECON_SAVE': '/share/user/iperror/data/univla/processed_data/libero_recon_256'
+        'VIDEO_ROOT': '/mnt/storage/users/liangyiwen/projects/UD-VLA/processed_data/libero_all',
+        'VIDEO_CODES_SAVE': '/mnt/storage/users/liangyiwen/projects/UD-VLA/processed_data/libero_all_codes_200',
+        'VIDEO_RECON_SAVE': '/mnt/storage/users/liangyiwen/projects/UD-VLA/processed_data/libero_recon_256'
     },
     'libero_gripper': {
         'min_pixels': 80 * 80,
         'interval': 1,
         'SIZE': (80, 80),
-        'VIDEO_ROOT': '/share/user/iperror/data/univla/processed_data/libero_all',
-        'VIDEO_CODES_SAVE': '/share/user/iperror/data/univla/processed_data/libero_all_gripper_codes_200',
-        'VIDEO_RECON_SAVE': '/share/user/iperror/data/univla/processed_data/libero_gripper_recon_256'
+        'VIDEO_ROOT': '/mnt/storage/users/liangyiwen/projects/UD-VLA/processed_data/libero_all',
+        'VIDEO_CODES_SAVE': '/mnt/storage/users/liangyiwen/projects/UD-VLA/processed_data/libero_all_gripper_codes_200',
+        'VIDEO_RECON_SAVE': '/mnt/storage/users/liangyiwen/projects/UD-VLA/processed_data/libero_gripper_recon_256'
     },
     'bridge_orig': {
         'min_pixels': 128 * 128,
@@ -407,13 +407,13 @@ def get_data_config(process_data):
 
 if __name__ == "__main__":
 
-    MODEL_HUB = "/share/user/iperror/data/univla/UniVLA/Emu3-VisionTokenizer"
-    path = "/share/user/iperror/data/univla/UniVLA/Emu3-VisionTokenizer"
+    MODEL_HUB = "/mnt/storage/users/liangyiwen/projects/UD-VLA/pretrain/Emu3-VisionTokenizer"
+    path = "/mnt/storage/users/liangyiwen/projects/UD-VLA/pretrain/Emu3-VisionTokenizer"
     # MODEL_HUB = "BAAI/Emu3-VisionTokenizer"
     # path = "/share/project/yuqi.wang/UniVLA/pretrain/Emu3-VisionVQ"
 
     # choose the dataset to process
-    process_data = 'Calvin_static'#"Calvin_static","Calvin_gripper", "libero",'libero_gripper'
+    process_data = 'libero_gripper'#"Calvin_static","Calvin_gripper", "libero",'libero_gripper'
     # process_data = 'ur5e_onetask_gripper'
     # current supported datasets
     simulator_list = ["Calvin_partial","Calvin_static","Calvin_gripper", "libero", 'libero_long', 'libero_gripper', 'maniskill']

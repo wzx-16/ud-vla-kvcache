@@ -305,8 +305,8 @@ def parser_args():
         "--ckpt_idx", type=int, default=-1, help="which ckpt is going to be evaluated"
     )
     parser.add_argument("--emu_hub", type=str, default="")
-    parser.add_argument("--vq_hub", type=str, default="/share/user/iperror/data/univla/UniVLA/Emu3-Stage1")
-    parser.add_argument("--vision_hub", type=str, default="/data/user/wsong890/user68/project/UniVLA/pretrain/UniVLA/Emu3-VisionTokenizer")
+    parser.add_argument("--vq_hub", type=str, default="/mnt/storage/users/liangyiwen/projects/UD-VLA/pretrain/Emu3-Stage1")
+    parser.add_argument("--vision_hub", type=str, default="/mnt/storage/users/liangyiwen/projects/UD-VLA/pretrain/Emu3-VisionTokenizer")
     parser.add_argument(
         "--task_suite_name",
         type=str,

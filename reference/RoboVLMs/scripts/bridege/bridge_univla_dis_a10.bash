@@ -1,6 +1,6 @@
 # shader_dir=rt means that we turn on ray-tracing rendering; this is quite crucial for the open / close drawer task as policies often rely on shadows to infer depth
 policy_model=openvla
-module load ffmpeg/6.0.1
+# module load ffmpeg/6.0.1
 scene_name=bridge_table_1_v1
 robot=widowx
 rgb_overlay_path=real_inpainting/bridge_real_eval_1.png
@@ -12,19 +12,20 @@ export SVULKAN2_HEADLESS=1
 export SAPIEN_NO_WINDOW=1
 
 # export CUDA_VISIBLE_DEVICES='0'
-export CUDA_VISIBLE_DEVICES=0
+export CUDA_VISIBLE_DEVICES=6
 # VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/nvidia_icd.json
-export VK_ICD_FILENAMES="/etc/vulkan/icd.d/nvidia_icd.json"
+# export VK_ICD_FILENAMES="/etc/vulkan/icd.d/nvidia_icd.json"
+export VK_ICD_FILENAMES="/usr/share/vulkan/icd.d/nvidia_icd.json"
 export PYTHONFAULTHANDLER=1
 timestamp=$(date +%Y%m%d%H%M)
 # ckpt_dir="/data/user/wsong890/user68/project/UniVLA/logs/UNIVLA_SIMPLERENV_BRIDGE_VIDEO_BS64_40k_s128/checkpoint-44000"
-ckpt_dir="/data/user/wsong890/user68/project/UniVLA/logs/UNIVLA_SIMPLERENV_BRIDGE_VIDEO_BS256_60k_a10"
+ckpt_dir="/mnt/storage/users/liangyiwen/infin_models/UNIVLA_SIMPLERENV_BRIDGE_VIDEO/checkpoint-8000"
 # fast_path="/data/user/wsong890/user68/project/UniVLA/pretrain/fast_bridge_t5_s50"
-fast_path="/data/user/wsong890/user68/project/UniVLA/pretrain/fast_bridge_trainval_t10_s50"
+fast_path="/mnt/storage/users/liangyiwen/projects/UD-VLA/pretrain/fast_bridge_trainval_t10_s50"
 steps=128
 predict_action_frames=10
-max_new_action_len=72
-max_new_tokens=708
+max_new_action_len=70
+max_new_tokens=1105
 python eval/simpler/main_inference_emu.py --policy-model ${policy_model} --emu_hub $ckpt_dir \
   --robot ${robot} --policy-setup widowx_bridge \
   --control-freq 5 --sim-freq 500 --max-episode-steps 60 \

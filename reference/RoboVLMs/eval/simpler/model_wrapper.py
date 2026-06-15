@@ -531,15 +531,15 @@ class EmuVLAInference_dis(EmuVLAInference):
         self.vision_gripper_queue = Queue(maxsize=self.window_size)
         self.action_queue = Queue(maxsize=self.window_size - 1)
         # self.use_mutil_maxnewtokens=use_mutil_maxnewtokens
-        self.max_new_tokens=kwargs.get("max_new_tokens",625+11+72)#1024+11+40
+        self.max_new_tokens=kwargs.get("max_new_tokens",1024+11+70)#1024+11+40  625+11+72
         self.predict_action_frames=kwargs.get("action_chunk",10)
         self.steps=kwargs.get("denoise_steps",72)
         self.inference_time=[]
         self.debug_image=kwargs.get("debug_image",False)
         self.debug_image=True
-        self.new_action_len=kwargs.get("new_action_len",72)
+        self.new_action_len=kwargs.get("new_action_len",70) # 72? 
         self.count=0
-        self.image_size=(200,200)
+        self.image_size=(256,256) # ori 200 200
         print("self.window_size:",self.window_size)
         # print("self.predict_action_frames:",self.predict_action_frames)
         print("self.max_new_tokens:",self.max_new_tokens)

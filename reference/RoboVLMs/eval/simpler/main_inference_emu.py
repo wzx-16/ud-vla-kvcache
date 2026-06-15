@@ -150,17 +150,18 @@ def get_args():
         "--log_name", type=str, default="results_univla", help="log name"
     )
     parser.add_argument("--emu_hub", type=str, default="")
-    parser.add_argument("--vq_hub", type=str, default="/share/user/iperror/data/univla/UniVLA/Emu3-Stage1")
-    parser.add_argument("--vision_hub", type=str, default="/data/user/wsong890/user68/project/UniVLA/pretrain/UniVLA/Emu3-VisionTokenizer")
+    parser.add_argument("--vq_hub", type=str, default="/mnt/storage/users/liangyiwen/projects/UD-VLA/pretrain/Emu3-Stage1")
+    parser.add_argument("--vision_hub", type=str, default="/mnt/storage/users/liangyiwen/projects/UD-VLA/pretrain/Emu3-VisionTokenizer")
     parser.add_argument("--no_cache", action="store_true")
     parser.add_argument("--double-step", action="store_true")
-    parser.add_argument("--CACHE_ROOT", type=str, default="/data/user/wsong890/user68/project/UniVLA/logs/simpler")
+    parser.add_argument("--CACHE_ROOT", type=str, default="/mnt/storage/users/liangyiwen/projects/UD-VLA/logs/simpler/8000")
     parser.add_argument("--dis_i2a", action="store_true")
     parser.add_argument("--steps", type=int, default=72)
-    parser.add_argument("--fast_path", type=str, default="/data/user/wsong890/user68/project/UniVLA/pretrain/fast_bridge_t5_s50")
+    parser.add_argument("--fast_path", type=str, default="/mnt/storage/users/liangyiwen/projects/UD-VLA/pretrain/fast_bridge_trainval_t10_s50")
     parser.add_argument("--predict_action_frames", type=int, default=5)
     parser.add_argument("--new_action_len", type=int, default=40)
     parser.add_argument("--max_new_tokens", type=int, default=625+11+72)
+    parser.add_argument("--no-video", action="store_true", help="Disable video saving to save disk space")
     args = parser.parse_args()
 
     # env args: robot pose

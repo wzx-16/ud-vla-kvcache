@@ -14,6 +14,7 @@ sys.path.insert(0, Path(__file__).absolute().parents[2].as_posix())
 # from robovlms.utils.zero_to_fp32 import convert_zero_checkpoint_to_fp32_state_dict
 
 import os
+os.environ["ROBOSUITE_LOG_PATH"] = "./robosuite.log"
 import cv2
 import numpy as np
 from PIL import Image
@@ -157,7 +158,7 @@ def evaluate(
                         # Save a sample image for debugging
                         # cv2.imwrite("sample_cot_image.png", img)
 
-                    if action_counter == 0:
+                    if action_counter == 0:  # 执行完10步之后再重新推理
                         if model.use_cot:
                             action, thought = model.step(obs_img, task_description)
                         else:
@@ -231,7 +232,7 @@ def evaluate(
 def prepare_observation(obs, resize_size):
     """Prepare observation for policy input."""
     # Get preprocessed images
-    img = get_libero_image(obs)
+    img = get_libero_image(obs)  # (256, 256, 3)
     wrist_img = get_libero_wrist_image(obs)
 
     # Prepare observations dict
@@ -307,6 +308,8 @@ def parser_args():
     parser.add_argument("--dis_i2a", action="store_true")
     parser.add_argument("--steps", type=int, default=72)
     parser.add_argument("--use_norm_all", type=bool, default=True)
+    parser.add_argument("--action_tokenizer", type=str, default="/mnt/storage/users/liangyiwen/projects/UD-VLA/pretrain/fast_libero_all_t10_s50",
+                        help="Path to action tokenizer")
 
     args = parser.parse_args()
     return args
@@ -333,6 +336,7 @@ def main():
             device=torch.device("cuda"),
             denoise_steps=args.steps,
             use_norm_all=args.use_norm_all,
+            fast_path=args.action_tokenizer,
         )
 
     else:
@@ -340,7 +344,8 @@ def main():
             emu_hub=args.emu_hub,
             vq_hub=args.vq_hub,
             vision_hub=args.vision_hub,
-            device=torch.device("cuda")
+            device=torch.device("cuda"),
+            fast_path=args.action_tokenizer,
         )
 
     sr_path = os.path.join(eval_log_dir, f"success_rate_calvin.txt")

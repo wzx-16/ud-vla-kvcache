@@ -12,7 +12,9 @@ export CUDA_VISIBLE_DEVICES=0
 # echo "cur worker id: ${ARNOLD_ID}"
 # echo "gpus per worker: ${ARNOLD_WORKER_GPU}"
 
-ckpt_dir="/data/user/wsong890/user68/project/UniVLA/pretrain/UniVLA/UNIVLA_LIBERO_VIDEO_BS192_8K"
+# ckpt_dir="/data/user/wsong890/user68/project/UniVLA/pretrain/UniVLA/UNIVLA_LIBERO_VIDEO_BS192_8K"
+ckpt_dir="pretrain/UD-VLA_LIBERO"
+CACHE_ROOT="./cache/libero_long_eval"
 # GPUS_PER_NODE=$ARNOLD_WORKER_GPU
 
 python eval/libero/evaluate_libero_emu.py \
@@ -20,5 +22,5 @@ python eval/libero/evaluate_libero_emu.py \
 --no_nccl \
 --no_action_ensemble \
 --task_suite_name libero_10 \
---cache_root /data/user/wsong890/user68/project/UniVLA/logs/libero \
+--cache_root ${CACHE_ROOT} \
 # --debug
