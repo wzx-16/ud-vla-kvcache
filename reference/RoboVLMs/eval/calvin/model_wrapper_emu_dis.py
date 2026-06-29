@@ -42,6 +42,11 @@ sys.path.append(str(Path(__file__).absolute().parents[3] / "Emu3"))
 from emu3.sampling import get_mask_chedule
 from emu3.mllm import Emu3Tokenizer, Emu3ForCausalLM, Emu3Processor
 from emu3.mllm import Emu3MoE
+from emu3.mllm.modeling_emu3 import (
+    attn_mask_image_blocks_bidir_after_second,
+    build_blockwise_attn_mask as emu3_build_blockwise_attn_mask,
+    build_blockwise_attn_mask_v3,
+)
 from transformers import LogitsProcessor
 import time
 class ActionIDConstraintLogitsProcessor(LogitsProcessor):
@@ -64,12 +69,13 @@ class ActionIDConstraintLogitsProcessor(LogitsProcessor):
         return scores
 
 class EmuVLAModel:   # 输出仅action, 标准自回归生成
-    def __init__(self,emu_hub,vq_hub,vision_hub,device,raw_calvin=True,use_jacobi_generate=False):
+    def __init__(self,emu_hub,vq_hub,vision_hub,device,raw_calvin=True,use_jacobi_generate=False,action_tokenizer_path=None):
         self.emu_hub = emu_hub
         self.vq_hub = vq_hub
         self.vision_hub = vision_hub
         self.device = device
         self.raw_calvin = raw_calvin
+        self.action_tokenizer_path = action_tokenizer_path
 
         # vllm
         self.vllm_accelerator = False
@@ -181,10 +187,12 @@ class EmuVLAModel:   # 输出仅action, 标准自回归生成
         self.processor = Emu3Processor(self.image_processor, self.image_tokenizer, self.tokenizer)
 
         # fast tokenization
-        if self.normalize_action:
-            fast_path = '/mnt/storage/users/liangyiwen/projects/UD-VLA/pretrain/fast_calvin_abcd_a10_s50'
+        if self.action_tokenizer_path is not None:
+            fast_path = self.action_tokenizer_path
+        elif self.normalize_action:
+            fast_path = '/root/autodl-tmp/projects/UD-VLA/pretrain/fast_calvin_abcd_a10_s50'
         else:
-            fast_path = "/mnt/storage/users/liangyiwen/projects/UD-VLA/pretrain/fast_calvin_abcd_a10_s50"
+            fast_path = '/root/autodl-tmp/projects/UD-VLA/pretrain/fast_calvin_abcd_a10_s50'
 
         self.action_tokenizer = AutoProcessor.from_pretrained(fast_path, trust_remote_code=True)
 
@@ -728,8 +736,7 @@ class EmuVLAModel_i_ia_dis(EmuVLAModel):
                         seq_len,
                         temperature,
                         allowed_action_token_ids,
-                        allowed_image_token_ids,    
-                        
+                        allowed_image_token_ids,
                         )
                 outputs = sampled_ids#
                 # print("outputs:",outputs)
@@ -953,12 +960,27 @@ def denoise_image(
     temperature=1,
     allowed_action_token_ids=None,
     allowed_image_token_ids=None,
+    past_key_values=None,
+    cached_prefix_input_ids=None,
+    kv_attention_mask=None,
     # eoa_index=None,
     ):
     
 
 
-    logits = forward(model, input_ids, attention_mask=attention_mask)
+    use_kv_cache = past_key_values is not None and cached_prefix_input_ids is not None
+    if use_kv_cache:
+        if kv_attention_mask is None:
+            kv_attention_mask = _cached_suffix_attention_mask(model, cached_prefix_input_ids, input_ids)
+        logits = forward(
+            model,
+            input_ids,
+            attention_mask=kv_attention_mask,
+            past_key_values=past_key_values,
+            use_cache=True,
+        )
+    else:
+        logits = forward(model, input_ids, attention_mask=attention_mask)
     logits = logits[:, -(seq_len + 1):-1, :]
     # print("logits.shape:", logits.shape)
     # if allowed_action_token_ids is not None:
@@ -1018,6 +1040,10 @@ def denoise_action(
     seq_len=70, 
     temperature=1,
     allowed_action_token_ids=None,
+    past_key_values=None,
+    cached_prefix_input_ids=None,
+    kv_attention_mask=None,
+    prefix_next_logits=None,
 
     # eoa_index=None,
     ):
@@ -1032,8 +1058,27 @@ def denoise_action(
             input_ids[:,-seq_len+eoa_index+1:]=mask_token_id
         
 
-    logits = forward(model, input_ids, attention_mask=attention_mask)
-    logits = logits[:, -(seq_len + 1):-1, :]
+    use_kv_cache = past_key_values is not None and cached_prefix_input_ids is not None
+    if use_kv_cache:
+        if kv_attention_mask is None:
+            kv_attention_mask = _cached_suffix_attention_mask(model, cached_prefix_input_ids, input_ids)
+        logits = forward(
+            model,
+            input_ids,
+            attention_mask=kv_attention_mask,
+            past_key_values=past_key_values,
+            use_cache=True,
+        )
+    else:
+        logits = forward(model, input_ids, attention_mask=attention_mask)
+    if use_kv_cache and input_ids.shape[1] == seq_len:
+        if prefix_next_logits is None:
+            prefix_next_logits = torch.zeros_like(logits[:, :1, :])
+        else:
+            prefix_next_logits = prefix_next_logits.to(device=logits.device, dtype=logits.dtype)
+        logits = torch.cat([prefix_next_logits, logits[:, :seq_len - 1, :]], dim=1)
+    else:
+        logits = logits[:, -(seq_len + 1):-1, :]
     # print("logits.shape:", logits.shape)
     if allowed_action_token_ids is not None:
         mask = torch.full_like(logits, float('-inf'))
@@ -1088,22 +1133,249 @@ def forward(
     config=None,
     labels_mask_text=None,
     labels_mask_image=None,
+    past_key_values=None,
+    use_cache=None,
     **kwargs,
 ):
     if attention_mask is not None:
         attention_mask = attention_mask.to(dtype=model.dtype)
-    # if input_embeddings is None:
-    #     logits = model.showo(input_ids=input_ids, attention_mask=attention_mask)['logits']
-    # else:
-    #     logits = model.showo(inputs_embeds=input_embeddings, attention_mask=attention_mask)['logits']
-    dict=model(input_ids=input_ids, attention_mask=attention_mask)
-    logits=dict['logits']
-    past=dict['past_key_values']
+    outputs = model(
+        input_ids=input_ids,
+        attention_mask=attention_mask,
+        past_key_values=past_key_values,
+        use_cache=use_cache if use_cache is not None else past_key_values is not None,
+    )
+    logits = outputs['logits']
 
     if labels is not None:
         raise NotImplementedError
 
     return logits
+
+
+_KV_CACHE_WARNED = set()
+
+def _warn_kv_once(key, message):
+    if key in _KV_CACHE_WARNED:
+        return
+    _KV_CACHE_WARNED.add(key)
+    print(message, flush=True)
+
+def _causal_attention_bias(input_ids, dtype):
+    batch_size, seq_len = input_ids.shape
+    device = input_ids.device
+    nonpad_cols = (input_ids != 151643).unsqueeze(1)
+    causal = torch.tril(torch.ones((seq_len, seq_len), dtype=torch.bool, device=device)).unsqueeze(0)
+    allowed = causal & nonpad_cols
+    bias = (~allowed).unsqueeze(1).to(torch.float32)
+    return bias.masked_fill_(bias.bool(), float('-inf')).to(dtype=dtype)
+
+
+def _prefix_cache_attention_mask(model, input_ids):
+    base_model = getattr(model, 'model', None)
+    dtype = model.dtype
+    if base_model is not None and getattr(base_model, 'use_blockwise_attn_mask', False):
+        try:
+            return emu3_build_blockwise_attn_mask(
+                input_ids,
+                boi_token_id=151852,
+                eoi_token_id=151853,
+                pad_token_id=151643,
+                boa_token_id=151844,
+                eoa_token_id=151845,
+                include_boundary_as_image=True,
+                return_bool_mask=False,
+                past_key_values_length=0,
+            ).to(dtype=dtype)
+        except Exception as exc:
+            _warn_kv_once('prefix_blockwise_to_causal', f'[kv-cache] falling back to causal prefix mask: {exc}')
+            return _causal_attention_bias(input_ids, dtype)
+    if base_model is not None and getattr(base_model, 'use_bidirectional_attn_mask', False):
+        try:
+            return attn_mask_image_blocks_bidir_after_second(
+                input_ids,
+                boi_token_id=151852,
+                eoi_token_id=151853,
+                pad_token_id=151643,
+                boa_token_id=151844,
+                eoa_token_id=151845,
+                include_boundary_as_image=True,
+                return_bool_mask=False,
+                past_key_values_length=0,
+            ).to(dtype=dtype)
+        except Exception as exc:
+            _warn_kv_once('prefix_bidir_to_causal', f'[kv-cache] falling back to causal prefix mask: {exc}')
+            return _causal_attention_bias(input_ids, dtype)
+    return torch.ones_like(input_ids)
+
+
+def _cached_suffix_attention_mask(model, cached_prefix_input_ids, cached_input_ids):
+    full_input_ids = torch.cat([cached_prefix_input_ids, cached_input_ids], dim=1)
+    query_start = cached_prefix_input_ids.shape[1]
+    base_model = getattr(model, 'model', None)
+    dtype = model.dtype
+    if base_model is not None and getattr(base_model, 'use_blockwise_attn_mask', False):
+        try:
+            mask = build_blockwise_attn_mask_v3(
+                full_input_ids,
+                boi_token_id=151852,
+                eoi_token_id=151853,
+                pad_token_id=151643,
+                boa_token_id=151844,
+                eoa_token_id=151845,
+                include_boundary_as_image=True,
+                return_bool_mask=False,
+                past_key_values_length=0,
+            )
+        except Exception as exc:
+            _warn_kv_once('suffix_v3_to_legacy', f'[kv-cache] falling back to legacy blockwise suffix mask: {exc}')
+            mask = emu3_build_blockwise_attn_mask(
+                full_input_ids,
+                boi_token_id=151852,
+                eoi_token_id=151853,
+                pad_token_id=151643,
+                boa_token_id=151844,
+                eoa_token_id=151845,
+                include_boundary_as_image=True,
+                return_bool_mask=False,
+                past_key_values_length=0,
+            )
+        return mask[:, :, query_start:, :].to(dtype=dtype)
+    if base_model is not None and getattr(base_model, 'use_bidirectional_attn_mask', False):
+        mask = attn_mask_image_blocks_bidir_after_second(
+            full_input_ids,
+            boi_token_id=151852,
+            eoi_token_id=151853,
+            pad_token_id=151643,
+            boa_token_id=151844,
+            eoa_token_id=151845,
+            include_boundary_as_image=True,
+            return_bool_mask=False,
+            past_key_values_length=0,
+        )
+        return mask[:, :, query_start:, :].to(dtype=dtype)
+    return torch.ones_like(full_input_ids)
+
+
+def prepare_denoise_kv_cache(model, prefix_input_ids):
+    if prefix_input_ids.shape[1] < 2:
+        return None
+    cached_prefix_input_ids = prefix_input_ids[:, :-1]
+    bridge_input_ids = prefix_input_ids[:, -1:]
+    try:
+        prefix_attention_mask = _prefix_cache_attention_mask(model, cached_prefix_input_ids)
+        outputs = model(
+            input_ids=cached_prefix_input_ids,
+            attention_mask=prefix_attention_mask,
+            use_cache=True,
+        )
+    except Exception as exc:
+        _warn_kv_once('prepare_disabled', f'[kv-cache] disabled for this step: {type(exc).__name__}: {exc}')
+        return None
+    return {
+        'past_key_values': outputs['past_key_values'],
+        'cached_prefix_input_ids': cached_prefix_input_ids,
+        'bridge_input_ids': bridge_input_ids,
+    }
+
+
+def _trim_past_key_values(past_key_values, trim_tokens):
+    if trim_tokens <= 0:
+        return past_key_values
+    if hasattr(past_key_values, 'delete_false_key_value'):
+        past_key_values.delete_false_key_value(trim_tokens)
+        return past_key_values
+    trimmed = []
+    for layer in past_key_values:
+        key, value = layer[:2]
+        new_layer = (key[..., :-trim_tokens, :], value[..., :-trim_tokens, :])
+        if len(layer) > 2:
+            new_layer = new_layer + tuple(layer[2:])
+        trimmed.append(new_layer)
+    return tuple(trimmed)
+
+
+def _action_image_cache_attention_mask(model, cached_prefix_input_ids, image_suffix_input_ids, action_input_ids):
+    full_for_mask = torch.cat([cached_prefix_input_ids, image_suffix_input_ids, action_input_ids], dim=1)
+    query_start = cached_prefix_input_ids.shape[1]
+    query_end = query_start + image_suffix_input_ids.shape[1]
+    base_model = getattr(model, 'model', None)
+    dtype = model.dtype
+    if base_model is not None and getattr(base_model, 'use_blockwise_attn_mask', False):
+        try:
+            mask = build_blockwise_attn_mask_v3(
+                full_for_mask,
+                boi_token_id=151852,
+                eoi_token_id=151853,
+                pad_token_id=151643,
+                boa_token_id=151844,
+                eoa_token_id=151845,
+                include_boundary_as_image=True,
+                return_bool_mask=False,
+                past_key_values_length=0,
+            )
+        except Exception as exc:
+            _warn_kv_once('action_image_v3_to_legacy', f'[kv-cache] falling back to legacy action image cache mask: {exc}')
+            mask = emu3_build_blockwise_attn_mask(
+                full_for_mask,
+                boi_token_id=151852,
+                eoi_token_id=151853,
+                pad_token_id=151643,
+                boa_token_id=151844,
+                eoa_token_id=151845,
+                include_boundary_as_image=True,
+                return_bool_mask=False,
+                past_key_values_length=0,
+            )
+        return mask[:, :, query_start:query_end, :query_end].to(dtype=dtype)
+    if base_model is not None and getattr(base_model, 'use_bidirectional_attn_mask', False):
+        mask = attn_mask_image_blocks_bidir_after_second(
+            full_for_mask,
+            boi_token_id=151852,
+            eoi_token_id=151853,
+            pad_token_id=151643,
+            boa_token_id=151844,
+            eoa_token_id=151845,
+            include_boundary_as_image=True,
+            return_bool_mask=False,
+            past_key_values_length=0,
+        )
+        return mask[:, :, query_start:query_end, :query_end].to(dtype=dtype)
+    return torch.ones(
+        (image_suffix_input_ids.shape[0], 1, image_suffix_input_ids.shape[1], query_end),
+        device=image_suffix_input_ids.device,
+        dtype=dtype,
+    )
+
+
+def prepare_action_denoise_kv_cache(model, base_kv_cache, image_suffix_input_ids, action_input_ids):
+    if base_kv_cache is None or image_suffix_input_ids.shape[1] < 1:
+        return None
+    action_len = action_input_ids.shape[1]
+    combined_input_ids = torch.cat([image_suffix_input_ids, action_input_ids], dim=1)
+    try:
+        attention_mask = _cached_suffix_attention_mask(
+            model,
+            base_kv_cache['cached_prefix_input_ids'],
+            combined_input_ids,
+        )
+        outputs = model(
+            input_ids=combined_input_ids,
+            attention_mask=attention_mask,
+            past_key_values=base_kv_cache['past_key_values'],
+            use_cache=True,
+        )
+    except Exception as exc:
+        _warn_kv_once('action_prepare_disabled', f'[kv-cache] action cache disabled for this step: {type(exc).__name__}: {exc}')
+        return None
+    return {
+        'past_key_values': _trim_past_key_values(outputs['past_key_values'], action_len),
+        'cached_prefix_input_ids': torch.cat(
+            [base_kv_cache['cached_prefix_input_ids'], image_suffix_input_ids],
+            dim=1,
+        ),
+        'prefix_next_logits': outputs['logits'][:, image_suffix_input_ids.shape[1] - 1:image_suffix_input_ids.shape[1], :].detach(),
+    }
 
 def log(t, eps=1e-20):
     return torch.log(t.clamp(min=eps))
@@ -1308,7 +1580,15 @@ def build_blockwise_attn_mask(
 
 class EmuVLAModel_i_ia_dis_2stage(EmuVLAModel):
     def __init__(self,emu_hub,vq_hub,vision_hub,device,raw_calvin=True,use_jacobi_generate=False,window_size=1,use_mutil_maxnewtokens=False,**kwargs):
-        super().__init__(emu_hub,vq_hub,vision_hub,device,raw_calvin,use_jacobi_generate)
+        super().__init__(
+            emu_hub,
+            vq_hub,
+            vision_hub,
+            device,
+            raw_calvin,
+            use_jacobi_generate,
+            action_tokenizer_path=kwargs.get("action_tokenizer"),
+        )
         self.window_size=window_size
         
         torch.set_printoptions(threshold=2000)
@@ -1321,6 +1601,15 @@ class EmuVLAModel_i_ia_dis_2stage(EmuVLAModel):
         self.action_steps=kwargs.get("action_steps",28)
         self.image_steps=kwargs.get("image_steps",64)
         self.steps=kwargs.get("steps",72)
+        self.use_kv_cache=kwargs.get("use_kv_cache",True)
+        self.kv_cache_hits=0
+        self.kv_cache_misses=0
+        self.kv_cache_prefix_tokens=0
+        self.kv_cache_suffix_tokens=0
+        self.action_kv_cache_hits=0
+        self.action_kv_cache_misses=0
+        self.action_kv_cache_prefix_tokens=0
+        self.action_kv_cache_suffix_tokens=0
         print("use EmuVLAModel_i_ia_dis_2stage")
         print("self.window_size:",self.window_size)
         print("self.predict_action_frames:",self.predict_action_frames)
@@ -1329,6 +1618,7 @@ class EmuVLAModel_i_ia_dis_2stage(EmuVLAModel):
         print("self.use_jacobi_generate:",self.use_jacobi_generate)
         print("self.action_steps:",self.action_steps)
         print("self.image_steps:",self.image_steps)
+        print("use_kv_cache:",self.use_kv_cache)
         # print("self.steps:",self.steps)
 
 
@@ -1444,7 +1734,7 @@ class EmuVLAModel_i_ia_dis_2stage(EmuVLAModel):
             
             # print("input_ids.shape:",final_inputs['input_ids'].shape)
             # print("input_ids_gen.shape:",input_ids_gen.shape)
-            input_ids=final_inputs['input_ids'].to(self.device)
+            prefix_input_ids=final_inputs['input_ids'].to(self.device)
             
 
             generator = torch.Generator(device=self.device).manual_seed(42)
@@ -1456,13 +1746,24 @@ class EmuVLAModel_i_ia_dis_2stage(EmuVLAModel):
                     # print("final_inputs.input_ids:", final_inputs.input_ids)
                     # print("final_inputs.attention_mask:", final_inputs.attention_mask)
                     #记录时间 
+                kv_cache = prepare_denoise_kv_cache(self.model, prefix_input_ids) if self.use_kv_cache else None
+                if kv_cache is not None:
+                    self.kv_cache_hits += 1
+                    self.kv_cache_prefix_tokens += kv_cache['cached_prefix_input_ids'].shape[1]
+                elif self.use_kv_cache:
+                    self.kv_cache_misses += 1
                 start = time.perf_counter()
                 iamge_steps=self.image_steps
                 seq_len=747
                 eoa_index=None
                 input_ids_gen = make_mask_image(history[0]['input_ids'], mask_token_id,mask_begin=151852,mask_end=151853).to(self.device)
                 # print("input_ids_gen,shape:",input_ids_gen.shape)
-                input_ids=torch.cat([input_ids,input_ids_gen],dim=1).to(self.device)  # 
+                if kv_cache is not None:
+                    input_ids=torch.cat([kv_cache['bridge_input_ids'],input_ids_gen],dim=1).to(self.device)
+                    kv_attention_mask = _cached_suffix_attention_mask(self.model, kv_cache['cached_prefix_input_ids'], input_ids)
+                else:
+                    input_ids=torch.cat([prefix_input_ids,input_ids_gen],dim=1).to(self.device)
+                    kv_attention_mask = None
                 for step in range(iamge_steps):
                     ratio = 1.0 * (step + 1) / iamge_steps
                     noise_schedule = mask_schedule
@@ -1481,14 +1782,40 @@ class EmuVLAModel_i_ia_dis_2stage(EmuVLAModel):
                         seq_len,
                         temperature,
                         allowed_action_token_ids,
-                        allowed_image_token_ids,    
-                        
+                        allowed_image_token_ids,
+                        past_key_values=kv_cache['past_key_values'] if kv_cache is not None else None,
+                        cached_prefix_input_ids=kv_cache['cached_prefix_input_ids'] if kv_cache is not None else None,
+                        kv_attention_mask=kv_attention_mask,
                         )
                 # print("output_iamge_ids:",sampled_ids)
                 input_ids[:,-seq_len:] = sampled_ids#
+                image_suffix_input_ids = input_ids
                 input_ids_gen=make_mask_action(mask_token_id,new_action_len=70).to(self.device)
+                action_kv_cache = prepare_action_denoise_kv_cache(
+                    self.model,
+                    kv_cache,
+                    image_suffix_input_ids,
+                    input_ids_gen,
+                ) if kv_cache is not None else None
+                if action_kv_cache is not None:
+                    self.action_kv_cache_hits += 1
+                    self.action_kv_cache_prefix_tokens += action_kv_cache['cached_prefix_input_ids'].shape[1]
+                    active_action_kv_cache = action_kv_cache
+                else:
+                    active_action_kv_cache = kv_cache
+                    if kv_cache is not None:
+                        self.action_kv_cache_misses += 1
+
                 # print("input_ids_gen.shape:",input_ids_gen.shape)
-                input_ids=torch.cat([input_ids,input_ids_gen],dim=1).to(self.device)
+                if action_kv_cache is not None:
+                    input_ids=input_ids_gen.clone().to(self.device)
+                    kv_attention_mask = _cached_suffix_attention_mask(self.model, action_kv_cache['cached_prefix_input_ids'], input_ids)
+                    self.action_kv_cache_suffix_tokens += input_ids.shape[1]
+                else:
+                    input_ids=torch.cat([image_suffix_input_ids,input_ids_gen],dim=1).to(self.device)
+                    if kv_cache is not None:
+                        kv_attention_mask = _cached_suffix_attention_mask(self.model, kv_cache['cached_prefix_input_ids'], input_ids)
+                        self.kv_cache_suffix_tokens += input_ids.shape[1]
                 action_steps=self.action_steps
                 seq_len=70
                 for step in range(action_steps):
@@ -1509,6 +1836,10 @@ class EmuVLAModel_i_ia_dis_2stage(EmuVLAModel):
                         seq_len,
                         temperature,
                         allowed_action_token_ids,
+                        past_key_values=active_action_kv_cache['past_key_values'] if active_action_kv_cache is not None else None,
+                        cached_prefix_input_ids=active_action_kv_cache['cached_prefix_input_ids'] if active_action_kv_cache is not None else None,
+                        kv_attention_mask=kv_attention_mask,
+                        prefix_next_logits=active_action_kv_cache.get('prefix_next_logits') if active_action_kv_cache is not None else None,
                         )
                 # print("sampled_ids.shape:",sampled_ids.shape)
                 outputs=sampled_ids

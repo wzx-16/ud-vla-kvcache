@@ -25,7 +25,7 @@ import copy
 from tqdm.auto import tqdm
 import sys
 import os
-os.environ["PYOPENGL_PLATFORM"] = "osmesa"
+os.environ.setdefault("PYOPENGL_PLATFORM", "egl")
 os.environ.pop("DISPLAY", None)
 import hydra
 from omegaconf import OmegaConf
@@ -36,6 +36,26 @@ import torch.multiprocessing as mp
 
 # os.environ["PYOPENGL_PLATFORM"] = "osmesa"
 import pyrender
+
+def _disable_pyopengl_shader_validation():
+    try:
+        import OpenGL.GL.shaders as gl_shader_utils
+    except Exception as exc:
+        print(f"[opengl] shader validation patch skipped: {exc}", flush=True)
+        return
+    if getattr(gl_shader_utils.compileProgram, "_udvla_no_validate", False):
+        return
+    original_compile_program = gl_shader_utils.compileProgram
+
+    def compile_program_no_validate(*shaders, **named):
+        named.setdefault("validate", False)
+        return original_compile_program(*shaders, **named)
+
+    compile_program_no_validate._udvla_no_validate = True
+    gl_shader_utils.compileProgram = compile_program_no_validate
+    print("[opengl] disabled eager PyOpenGL shader validation for headless rendering", flush=True)
+
+_disable_pyopengl_shader_validation()
 
 from calvin_agent.evaluation.multistep_sequences import get_sequences
 from calvin_agent.evaluation.utils import (
@@ -94,12 +114,28 @@ def world_info_from_env():
 
     return local_rank, global_rank, world_size
 
-def make_env(dataset_path):
-    val_folder = Path(dataset_path) / "validation"
-    return get_env(val_folder, show_gui=False)
+def _resolve_calvin_validation_path(dataset_path):
+    dataset_path = Path(dataset_path)
+    candidates = [dataset_path]
+    if dataset_path.name != "validation":
+        candidates.append(dataset_path / "validation")
+    candidates.extend(sorted(dataset_path.glob("*/validation")))
+    candidates.extend(sorted(dataset_path.glob("*/*/validation")))
+    for candidate in candidates:
+        if (candidate / ".hydra" / "merged_config.yaml").exists():
+            return candidate
+    raise FileNotFoundError(
+        f"Could not find CALVIN validation directory with .hydra/merged_config.yaml under {dataset_path}"
+    )
 
-def setup():
-    dist.init_process_group(backend="nccl")
+def make_env(dataset_path):
+    val_folder = _resolve_calvin_validation_path(dataset_path)
+    print(f"[calvin] using validation dataset: {val_folder}", flush=True)
+    obs_space = {"rgb_obs": ["rgb_static", "rgb_gripper"], "depth_obs": []}
+    return get_env(val_folder, obs_space=obs_space, show_gui=False)
+
+def setup(backend="nccl"):
+    dist.init_process_group(backend=backend)
     print(int(os.environ["LOCAL_RANK"]))
     torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
 
@@ -113,12 +149,16 @@ def evaluate_policy(
     debug=False,
     raw_calvin=False,
     diverse_inst=False,
+    calvin_conf_path=None,
+    save_gifs=False,
 ):
     """Run this function to evaluate a model on the CALVIN challenge."""
-    ### hard code the conf_dir
-    # conf_dir = Path("./calvin/calvin_models") / "conf"
-    conf_dir = Path("/mnt/storage/users/liangyiwen/projects/UD-VLA/reference/RoboVLMs/calvin/calvin_models") / "conf"
-    ### 
+    if calvin_conf_path is None:
+        local_conf = Path(__file__).absolute().parents[2] / "calvin/calvin_models/conf"
+        fallback_conf = Path("/root/autodl-tmp/projects/UD-VLA/reference/RoboVLMs/calvin/calvin_models/conf")
+        conf_dir = local_conf if local_conf.exists() else fallback_conf
+    else:
+        conf_dir = Path(calvin_conf_path)
 
     task_cfg = OmegaConf.load(
         conf_dir / "callbacks/rollout/tasks/new_playtable_tasks.yaml"
@@ -162,6 +202,7 @@ def evaluate_policy(
             sequence_i,
             raw_calvin,
             diverse_inst=diverse_inst,
+            save_gifs=save_gifs,
         )
         results.append(result)
         if not debug:
@@ -298,6 +339,7 @@ def evaluate_sequence(
     sequence_i,
     raw_calvin,
     diverse_inst=False,
+    save_gifs=False,
 ):
     """Evaluates a sequence of language instructions."""
     robot_obs, scene_obs = get_env_state_for_initial_condition(initial_state)
@@ -323,6 +365,7 @@ def evaluate_sequence(
             sequence_i,
             raw_calvin,
             diverse_inst=diverse_inst,
+            save_gifs=save_gifs,
         )
         # import pdb
         # pdb.set_trace()
@@ -346,11 +389,14 @@ def rollout(
     sequence_i,
     raw_calvin=False,
     diverse_inst=False,
+    save_gifs=False,
 ):
     """Run the actual rollout on one subtask (which is one natural language instruction)."""
+    capture_gif = debug or save_gifs
     if debug:
         print(f"{subtask} ", end="")
         time.sleep(0.5)
+    if capture_gif:
         img_list = []
     obs = env.get_obs()
     # get lang annotation for subtask
@@ -373,7 +419,7 @@ def rollout(
                 obs, _, _, current_info = env.step(single_action)
                 # time2 = time()
                 # print(f"Env step execution time: {time2 - time1:.4f} seconds")
-                if debug:
+                if capture_gif:
                     img_copy = copy.deepcopy(obs["rgb_obs"]["rgb_static"])
                     img_list.append(img_copy)
                 # time1 = time()
@@ -384,8 +430,9 @@ def rollout(
                 # time2 = time()
                 # print(f"Task oracle execution time: {time2 - time1:.4f} seconds")
                 if len(current_task_info) > 0:
-                    if debug:
-                        print(colored("success", "green"), end=" ")
+                    if capture_gif:
+                        if debug:
+                            print(colored("success", "green"), end=" ")
                         clip = ImageSequenceClip(img_list, fps=30)
                         clip.write_gif(
                             os.path.join(
@@ -397,7 +444,7 @@ def rollout(
         else:
             obs, _, _, current_info = env.step(action)
             
-            if debug:
+            if capture_gif:
                 img_copy = copy.deepcopy(obs["rgb_obs"]["rgb_static"])
                 img_list.append(img_copy)
 
@@ -406,8 +453,9 @@ def rollout(
                 start_info, current_info, {subtask}
             )
             if len(current_task_info) > 0:
-                if debug:
-                    print(colored("success", "green"), end=" ")
+                if capture_gif:
+                    if debug:
+                        print(colored("success", "green"), end=" ")
                     clip = ImageSequenceClip(img_list, fps=30)
                     clip.write_gif(
                         os.path.join(
@@ -417,8 +465,9 @@ def rollout(
                     )
                 return True
 
-    if debug:
-        print(colored("fail", "red"), end=" ")
+    if capture_gif:
+        if debug:
+            print(colored("fail", "red"), end=" ")
         clip = ImageSequenceClip(img_list, fps=30)
         clip.write_gif(
             os.path.join(eval_log_dir, f"{sequence_i}-{subtask_i}-{subtask}-fail.gif"),
@@ -444,16 +493,30 @@ def parser_args():
         action="store_true",
         help="Print debug info and visualize environment.",
     )
+    parser.add_argument(
+        "--save_gifs",
+        action="store_true",
+        help="Save rollout GIFs to the evaluation result directory without enabling debug mode.",
+    )
+    parser.add_argument(
+        "--debug_image",
+        action="store_true",
+        help="Alias for --save_gifs.",
+    )
 
     parser.add_argument("--emu_hub", type=str, default="")
     parser.add_argument("--vq_hub", type=str, default="/data/user/wsong890/user68/project/UniVLA/pretrain/model/model/Emu3-Stage1")
     parser.add_argument("--vision_hub", type=str, default="/data/user/wsong890/user68/project/UniVLA/pretrain/model/model/Emu3-VisionTokenizer")
     parser.add_argument("--device_id", default=0, type=int, help="CUDA device")
     parser.add_argument("--no_cache", action="store_true")
+    parser.add_argument("--no_nccl", action="store_true")
     parser.add_argument("--raw_calvin", action="store_true")
     parser.add_argument("--debug_model", action="store_true")
     parser.add_argument("--diverse_inst", action="store_true")
     parser.add_argument("--CACHE_ROOT", type=str, default='./logs/calvin_exp_main/univla_calvin_abcd_video')
+    parser.add_argument("--calvin_conf_path", type=str, default=None)
+    parser.add_argument("--action_tokenizer", type=str, default="/root/autodl-tmp/projects/UD-VLA/pretrain/fast_calvin_abcd_a10_s50")
+    parser.add_argument("--num_sequences", default=500, type=int, help="number of CALVIN sequences to evaluate")
     parser.add_argument("--evla_i2ia", action="store_true")
     parser.add_argument("--evla_i2aia", action="store_true")
     parser.add_argument("--use_jacobi_generate", action="store_true")
@@ -464,6 +527,7 @@ def parser_args():
     parser.add_argument("--dis_i2a", action="store_true")
     parser.add_argument("--dis_i2a_2stage", action="store_true")
     parser.add_argument("--dis_i2a_kv", action="store_true")
+    parser.add_argument("--disable_kv_cache", action="store_true")
     parser.add_argument("--action_steps", default=28, type=int, help="action steps")
     parser.add_argument("--image_steps", default=64, type=int, help="image steps")
     parser.add_argument("--steps", default=64, type=int, help="image steps")
@@ -473,16 +537,17 @@ def parser_args():
 
 def main():
     args = parser_args()
-    setup()
+    setup(backend="gloo" if args.no_nccl else "nccl")
     CACHE_ROOT = args.CACHE_ROOT
     from datetime import datetime
     eval_log_dir = os.path.join(CACHE_ROOT, f'eval_{datetime.now().strftime("%Y%m%d_%H%M")}')
     os.makedirs(eval_log_dir, exist_ok=True)
 
     args.local_rank, args.rank, args.world_size = world_info_from_env()
-    global ACT_CHUNK,EP_LEN
+    global ACT_CHUNK,EP_LEN,NUM_SEQUENCES
     ACT_CHUNK = args.action_chunk
     EP_LEN = 360 // ACT_CHUNK
+    NUM_SEQUENCES = args.num_sequences
     env = make_env(args.dataset_path)
 
     if args.evla_i2ia:
@@ -528,7 +593,9 @@ def main():
             use_jacobi_generate=args.use_jacobi_generate,
             action_steps=args.action_steps,
             image_steps=args.image_steps,
-            steps=args.steps
+            steps=args.steps,
+            use_kv_cache=not args.disable_kv_cache,
+            action_tokenizer=args.action_tokenizer,
         )
     else: #iai2a  
         model = EmuVLAModel(
@@ -566,23 +633,40 @@ def main():
         eval_log_dir=eval_log_dir,
         debug=args.debug,
         diverse_inst=args.diverse_inst,
+        calvin_conf_path=args.calvin_conf_path,
+        save_gifs=args.save_gifs or args.debug_image,
     )
 
     # gather results
     with open("configs/data/calvin/eval_sequences.json", "r") as f:
         eval_sequences = json.load(f)
-    # eval_sequences = eval_sequences[:NUM_SEQUENCES]
-    eval_sequences = eval_sequences[12:16]
+    eval_sequences = eval_sequences[:NUM_SEQUENCES]
     eval_sequences = eval_sequences[args.rank :: args.world_size]
     print_and_save(results, eval_sequences, result_path, None)
     
-    speed_mean = np.mean(model.inference_time)
-    speed_min = np.min(model.inference_time)
-    speed_max = np.max(model.inference_time)
+    if len(model.inference_time) > 0:
+        speed_mean = float(np.mean(model.inference_time))
+        speed_min = float(np.min(model.inference_time))
+        speed_max = float(np.max(model.inference_time))
+    else:
+        speed_mean = speed_min = speed_max = None
     print("speed_mean:", speed_mean)
     print("speed_min:", speed_min)
     print("speed_max:", speed_max)
-    json.dump({"speed_mean": speed_mean, "speed_min": speed_min, "speed_max": speed_max}, open(os.path.join(eval_log_dir, f"speed_info_rank{args.rank}.json"), "w"))
+    speed_info = {"speed_mean": speed_mean, "speed_min": speed_min, "speed_max": speed_max}
+    if hasattr(model, "kv_cache_hits"):
+        speed_info.update({
+            "kv_cache_hits": int(model.kv_cache_hits),
+            "kv_cache_misses": int(model.kv_cache_misses),
+            "kv_cache_prefix_tokens": int(model.kv_cache_prefix_tokens),
+            "kv_cache_suffix_tokens": int(model.kv_cache_suffix_tokens),
+            "action_kv_cache_hits": int(getattr(model, "action_kv_cache_hits", 0)),
+            "action_kv_cache_misses": int(getattr(model, "action_kv_cache_misses", 0)),
+            "action_kv_cache_prefix_tokens": int(getattr(model, "action_kv_cache_prefix_tokens", 0)),
+            "action_kv_cache_suffix_tokens": int(getattr(model, "action_kv_cache_suffix_tokens", 0)),
+        })
+        print("KV cache hits/misses:", model.kv_cache_hits, model.kv_cache_misses)
+    json.dump(speed_info, open(os.path.join(eval_log_dir, f"speed_info_rank{args.rank}.json"), "w"))
 
 
     if args.no_cache and args.local_rank == 0:

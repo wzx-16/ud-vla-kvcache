@@ -10,9 +10,14 @@ from transformers.generation import LogitsProcessorList, PrefixConstrainedLogits
 import sys
 # sys.path.append("/data/user/wsong890/user68/project/UniVLA/reference/Emu3")
 from pathlib import Path
-sys.path.append(str(Path(__file__).absolute().parents[3] / "Emu3"))
+sys.path.insert(0, str(Path(__file__).absolute().parents[3] / "Emu3"))
 from emu3.mllm import Emu3Tokenizer, Emu3ForCausalLM, Emu3Processor
 from emu3.mllm import Emu3MoE
+from emu3.mllm.modeling_emu3 import (
+    attn_mask_image_blocks_bidir_after_second,
+    build_blockwise_attn_mask,
+    build_blockwise_attn_mask_v3,
+)
 from transformers import LogitsProcessor
 from emu3.sampling import get_mask_chedule
 import time
@@ -97,6 +102,7 @@ class EmuVLAModel:
                     bos_token_id=self.model.config.bos_token_id,
                     eos_token_id=self.eoa_token_id,
                     do_sample=False,
+                    use_cache=True,
                 )
         else:
             self.GENERATION_CONFIG = GenerationConfig(
@@ -182,6 +188,7 @@ class EmuVLAModel:
 
     def preprocess(self, image,img_size=(200,200),wrist_img_size=(200,200)):
         # preprocess image
+        self.image_tokenizer = self.image_tokenizer.to(self.device)
         agent_view = image['full_image']
         agent_view = Image.fromarray(agent_view)
         # agent_view = agent_view.resize((200, 200))
@@ -962,22 +969,142 @@ def forward(
     config=None,
     labels_mask_text=None,
     labels_mask_image=None,
+    past_key_values=None,
+    use_cache=None,
     **kwargs,
 ):
     if attention_mask is not None:
         attention_mask = attention_mask.to(dtype=model.dtype)
-    # if input_embeddings is None:
-    #     logits = model.showo(input_ids=input_ids, attention_mask=attention_mask)['logits']
-    # else:
-    #     logits = model.showo(inputs_embeds=input_embeddings, attention_mask=attention_mask)['logits']
-    dict=model(input_ids=input_ids, attention_mask=attention_mask)
-    logits=dict['logits']
-    past=dict['past_key_values']
+    outputs = model(
+        input_ids=input_ids,
+        attention_mask=attention_mask,
+        past_key_values=past_key_values,
+        use_cache=use_cache if use_cache is not None else past_key_values is not None,
+    )
+    logits = outputs['logits']
 
     if labels is not None:
         raise NotImplementedError
 
     return logits
+
+
+def _causal_attention_bias(input_ids, dtype):
+    batch_size, seq_len = input_ids.shape
+    device = input_ids.device
+    nonpad_cols = (input_ids != 151643).unsqueeze(1)
+    causal = torch.tril(torch.ones((seq_len, seq_len), dtype=torch.bool, device=device)).unsqueeze(0)
+    allowed = causal & nonpad_cols
+    bias = (~allowed).unsqueeze(1).to(torch.float32)
+    return bias.masked_fill_(bias.bool(), float('-inf')).to(dtype=dtype)
+
+
+def _prefix_cache_attention_mask(model, input_ids):
+    base_model = getattr(model, 'model', None)
+    dtype = model.dtype
+    if base_model is not None and getattr(base_model, 'use_blockwise_attn_mask', False):
+        try:
+            return build_blockwise_attn_mask(
+                input_ids,
+                boi_token_id=151852,
+                eoi_token_id=151853,
+                pad_token_id=151643,
+                boa_token_id=151844,
+                eoa_token_id=151845,
+                include_boundary_as_image=True,
+                return_bool_mask=False,
+                past_key_values_length=0,
+            ).to(dtype=dtype)
+        except Exception as exc:
+            print(f'[kv-cache] falling back to causal prefix mask: {exc}', flush=True)
+            return _causal_attention_bias(input_ids, dtype)
+    if base_model is not None and getattr(base_model, 'use_bidirectional_attn_mask', False):
+        try:
+            return attn_mask_image_blocks_bidir_after_second(
+                input_ids,
+                boi_token_id=151852,
+                eoi_token_id=151853,
+                pad_token_id=151643,
+                boa_token_id=151844,
+                eoa_token_id=151845,
+                include_boundary_as_image=True,
+                return_bool_mask=False,
+                past_key_values_length=0,
+            ).to(dtype=dtype)
+        except Exception as exc:
+            print(f'[kv-cache] falling back to causal prefix mask: {exc}', flush=True)
+            return _causal_attention_bias(input_ids, dtype)
+    return torch.ones_like(input_ids)
+
+
+def _cached_suffix_attention_mask(model, cached_prefix_input_ids, cached_input_ids):
+    full_input_ids = torch.cat([cached_prefix_input_ids, cached_input_ids], dim=1)
+    query_start = cached_prefix_input_ids.shape[1]
+    base_model = getattr(model, 'model', None)
+    dtype = model.dtype
+    if base_model is not None and getattr(base_model, 'use_blockwise_attn_mask', False):
+        try:
+            mask = build_blockwise_attn_mask_v3(
+                full_input_ids,
+                boi_token_id=151852,
+                eoi_token_id=151853,
+                pad_token_id=151643,
+                boa_token_id=151844,
+                eoa_token_id=151845,
+                include_boundary_as_image=True,
+                return_bool_mask=False,
+                past_key_values_length=0,
+            )
+        except Exception as exc:
+            print(f'[kv-cache] falling back to legacy blockwise suffix mask: {exc}', flush=True)
+            mask = build_blockwise_attn_mask(
+                full_input_ids,
+                boi_token_id=151852,
+                eoi_token_id=151853,
+                pad_token_id=151643,
+                boa_token_id=151844,
+                eoa_token_id=151845,
+                include_boundary_as_image=True,
+                return_bool_mask=False,
+                past_key_values_length=0,
+            )
+        return mask[:, :, query_start:, :].to(dtype=dtype)
+    if base_model is not None and getattr(base_model, 'use_bidirectional_attn_mask', False):
+        mask = attn_mask_image_blocks_bidir_after_second(
+            full_input_ids,
+            boi_token_id=151852,
+            eoi_token_id=151853,
+            pad_token_id=151643,
+            boa_token_id=151844,
+            eoa_token_id=151845,
+            include_boundary_as_image=True,
+            return_bool_mask=False,
+            past_key_values_length=0,
+        )
+        return mask[:, :, query_start:, :].to(dtype=dtype)
+    return torch.ones_like(full_input_ids)
+
+
+def prepare_denoise_kv_cache(model, prefix_input_ids):
+    if prefix_input_ids.shape[1] < 2:
+        return None
+    cached_prefix_input_ids = prefix_input_ids[:, :-1]
+    bridge_input_ids = prefix_input_ids[:, -1:]
+    try:
+        prefix_attention_mask = _prefix_cache_attention_mask(model, cached_prefix_input_ids)
+        outputs = model(
+            input_ids=cached_prefix_input_ids,
+            attention_mask=prefix_attention_mask,
+            use_cache=True,
+        )
+    except Exception as exc:
+        print(f'[kv-cache] disabled for this step: {type(exc).__name__}: {exc}', flush=True)
+        return None
+    return {
+        'past_key_values': outputs['past_key_values'],
+        'cached_prefix_input_ids': cached_prefix_input_ids,
+        'bridge_input_ids': bridge_input_ids,
+    }
 
 def log(t, eps=1e-20):
     return torch.log(t.clamp(min=eps))
@@ -1322,3 +1449,512 @@ class EmuVLAModel_i_ia_dis_2stage(EmuVLAModel):
         
         action = 0.5 * (action + 1) * (action_high - action_low) + action_low
         return action
+
+
+def _sample_logits_in_chunks(logits, generator=None, chunk_size=64):
+    sampled_chunks = []
+    selected_prob_chunks = []
+    vocab_size = logits.size(-1)
+    for start in range(0, logits.size(1), chunk_size):
+        end = min(start + chunk_size, logits.size(1))
+        probs = logits[:, start:end, :].softmax(dim=-1)
+        sampled = torch.multinomial(
+            probs.reshape(-1, vocab_size),
+            1,
+            generator=generator,
+        )[:, 0].view(logits.size(0), end - start)
+        selected_probs = torch.gather(probs, -1, sampled.long()[..., None]).squeeze(-1)
+        sampled_chunks.append(sampled)
+        selected_prob_chunks.append(selected_probs)
+        del probs
+    return torch.cat(sampled_chunks, dim=1), torch.cat(selected_prob_chunks, dim=1)
+
+class DenoiseScheduler:
+    def __init__(self, mode='baseline', image_len=747, action_len=70, image_cap_ratio=0.5):
+        self.mode = mode
+        self.image_len = image_len
+        self.action_len = action_len
+        self.image_cap_ratio = image_cap_ratio
+
+    def apply_image_cap(self, masking, unknown_map, input_ids_gen, image_len, mask_token_id):
+        already_revealed = (input_ids_gen[:, :image_len] != mask_token_id).sum(dim=-1)
+        max_reveal = int(self.image_len * self.image_cap_ratio)
+        for b in range(already_revealed.shape[0]):
+            if already_revealed[b].item() >= max_reveal:
+                masking[b, :image_len] = masking[b, :image_len] | unknown_map[b, :image_len]
+
+    def step(self, masking, unknown_map, input_ids_gen, image_len, mask_token_id):
+        if self.mode == 'image_cap':
+            self.apply_image_cap(masking, unknown_map, input_ids_gen, image_len, mask_token_id)
+
+
+def denoise_2phase_decoupled_capped(
+    model,
+    input_ids,
+    input_ids_gen,
+    attention_mask,
+    generator,
+    ratio,
+    mask_token_id,
+    noise_schedule,
+    seq_len=747 + 70,
+    temperature=1,
+    allowed_action_token_ids=None,
+    allowed_image_token_ids=None,
+    image_only=False,
+    step_info=None,
+    phase2_step=None,
+    phase2_total=None,
+    scheduler=None,
+    past_key_values=None,
+    cached_prefix_input_ids=None,
+    kv_attention_mask=None,
+):
+    use_kv_cache = past_key_values is not None and cached_prefix_input_ids is not None
+    eoa_index_tuple = torch.where(input_ids_gen == 151845)
+    if len(eoa_index_tuple[1]) > 0:
+        eoa_index = eoa_index_tuple[1][0]
+        input_ids_gen[:, eoa_index + 1:] = mask_token_id
+        if use_kv_cache:
+            input_ids[:, eoa_index + 2:] = mask_token_id
+        else:
+            input_ids[:, -seq_len + eoa_index + 1:] = mask_token_id
+
+    if use_kv_cache:
+        if kv_attention_mask is None:
+            kv_attention_mask = _cached_suffix_attention_mask(model, cached_prefix_input_ids, input_ids)
+        logits = forward(
+            model,
+            input_ids,
+            attention_mask=kv_attention_mask,
+            past_key_values=past_key_values,
+            use_cache=True,
+        )
+        logits = logits[:, :-1, :]
+    else:
+        logits = forward(model, input_ids, attention_mask=attention_mask)
+        logits = logits[:, -(seq_len + 1):-1, :]
+
+    if image_only:
+        if allowed_image_token_ids is not None:
+            mask = torch.full_like(logits[:, :-70, :], float('-inf'))
+            allowed_image_token_ids_tensor = torch.tensor(allowed_image_token_ids, device=logits.device)
+            mask[:, :, allowed_image_token_ids_tensor] = 0
+            logits[:, :-70, :] += mask
+    else:
+        if allowed_action_token_ids is not None:
+            mask = torch.full_like(logits[:, -70:, :], float('-inf'))
+            allowed_action_token_ids_tensor = torch.tensor(allowed_action_token_ids, device=logits.device)
+            mask[:, :, allowed_action_token_ids_tensor] = 0
+            logits[:, -70:, :] += mask
+        if allowed_image_token_ids is not None:
+            mask = torch.full_like(logits[:, :-70, :], float('-inf'))
+            allowed_image_token_ids_tensor = torch.tensor(allowed_image_token_ids, device=logits.device)
+            mask[:, :, allowed_image_token_ids_tensor] = 0
+            logits[:, :-70, :] += mask
+
+    sampled_ids, selected_probs = _sample_logits_in_chunks(logits, generator=generator)
+
+    unknown_map = input_ids_gen == mask_token_id
+    sampled_ids = torch.where(unknown_map, sampled_ids, input_ids_gen)
+
+    image_len = seq_len - 70
+    action_len = 70
+    if image_only:
+        sampled_ids[:, image_len + 1:] = mask_token_id
+
+    mask_ratio = noise_schedule(torch.tensor(ratio))
+    selected_probs = torch.where(unknown_map, selected_probs, torch.finfo(selected_probs.dtype).max)
+
+    temperature = temperature * (1.0 - ratio)
+    mask_len = (seq_len * mask_ratio).floor().unsqueeze(0).to(logits.device)
+
+    if image_only:
+        action_unknown_num = unknown_map[:, image_len + 1:].sum(dim=-1, keepdim=True)
+        image_mask_len = mask_len - action_unknown_num
+        image_unknown_num = unknown_map[:, :image_len].sum(dim=-1, keepdim=True)
+        image_mask_len = torch.clamp(image_mask_len, min=torch.zeros_like(image_mask_len), max=image_unknown_num)
+        image_masking = mask_by_random_topk(image_mask_len, selected_probs[:, :image_len], temperature, generator=generator)
+        boa_keep = torch.zeros(unknown_map[:, image_len:image_len + 1].shape, dtype=torch.bool, device=unknown_map.device)
+        action_masking = torch.ones_like(unknown_map[:, image_len + 1:], dtype=torch.bool)
+    else:
+        image_mask_len = (image_len * mask_ratio).floor().unsqueeze(0).to(logits.device)
+        action_phase_ratio = (phase2_step + 1) / phase2_total if phase2_total and phase2_total > 0 else 1.0
+        action_mask_ratio = noise_schedule(torch.tensor(action_phase_ratio))
+        action_mask_len = (action_len * action_mask_ratio).floor().unsqueeze(0).to(logits.device)
+
+        img_unknown = unknown_map[:, :image_len].sum(dim=-1, keepdim=True)
+        act_unknown = unknown_map[:, image_len + 1:].sum(dim=-1, keepdim=True)
+        image_mask_len = torch.clamp(image_mask_len, min=torch.zeros_like(image_mask_len), max=img_unknown)
+        action_mask_len = torch.clamp(action_mask_len, min=torch.zeros_like(action_mask_len), max=act_unknown)
+
+        image_masking = mask_by_random_topk(image_mask_len, selected_probs[:, :image_len], temperature, generator=generator)
+        boa_keep = torch.zeros(unknown_map[:, image_len:image_len + 1].shape, dtype=torch.bool, device=unknown_map.device)
+        action_mask_len = torch.clamp(action_mask_len, max=68)
+        action_masking = mask_by_random_topk(action_mask_len, selected_probs[:, image_len + 1:], temperature, generator=generator)
+
+    masking = torch.cat([image_masking, boa_keep, action_masking], dim=1)
+    if scheduler is not None:
+        scheduler.step(masking, unknown_map, input_ids_gen, image_len, mask_token_id)
+
+    input_ids_gen = torch.where(masking, mask_token_id, sampled_ids)
+    if use_kv_cache:
+        input_ids[:, 1:] = input_ids_gen
+    else:
+        input_ids[:, -seq_len:] = input_ids_gen
+    return input_ids, input_ids_gen, temperature, sampled_ids
+
+
+class EmuVLAModel_i_ia_dis_2phase_decoupled_capped(EmuVLAModel):
+    def __init__(self, emu_hub, vq_hub, vision_hub, device, window_size=1,
+                 fast_path='/data/user/wsong890/user68/project/UniVLA/pretrain/fast',
+                 use_mutil_maxnewtokens=False, use_vote_ensemble=False, **kwargs):
+        super().__init__(emu_hub, vq_hub, vision_hub, device, fast_path)
+        self.window_size = window_size
+        torch.set_printoptions(threshold=2000)
+        self.vision_queue = Queue(maxsize=self.window_size)
+        self.vision_gripper_queue = Queue(maxsize=self.window_size)
+        self.action_queue = Queue(maxsize=self.window_size - 1)
+        self.use_mutil_maxnewtokens = use_mutil_maxnewtokens
+        self.predict_action_frames = kwargs.get('action_chunk', 10)
+        self.max_action_len = kwargs.get('max_action_len', 70)
+        self.max_new_tokens = kwargs.get('max_new_tokens', 747 + self.max_action_len)
+        self.steps = kwargs.get('steps', 72)
+        self.inference_time = []
+        self.use_norm_single = kwargs.get('use_norm_single', False)
+        self.img_size = kwargs.get('img_size', (200, 200))
+        self.wrist_img_size = kwargs.get('wrist_img_size', (80, 80))
+        self.image_steps_phase1 = kwargs.get('image_steps_phase1', 32)
+        self.image_cap_ratio = kwargs.get('image_cap_ratio', 0.5)
+        self.debug_image = kwargs.get('debug_image', False)
+        self.use_kv_cache = kwargs.get('use_kv_cache', True)
+        self.use_vote_ensemble = kwargs.get('use_vote_ensemble', use_vote_ensemble)
+        self.ensemble_mode = kwargs.get('ensemble_mode', 'lasthalf_maxgap')
+        self.ensemble_topk = kwargs.get('ensemble_topk', 5)
+        self.best_step_counter = {}
+        self.kv_cache_hits = 0
+        self.kv_cache_misses = 0
+        self.kv_cache_prefix_tokens = 0
+        self.kv_cache_suffix_tokens = 0
+        self.count = 0
+        self.scheduler = DenoiseScheduler(
+            mode='image_cap',
+            image_len=747,
+            action_len=70,
+            image_cap_ratio=self.image_cap_ratio,
+        )
+        print('use EmuVLAModel_i_ia_dis_2phase_decoupled_capped')
+        print('self.window_size:', self.window_size)
+        print('self.predict_action_frames:', self.predict_action_frames)
+        print('self.max_new_tokens:', self.max_new_tokens)
+        print('self.steps:', self.steps)
+        print('self.image_steps_phase1:', self.image_steps_phase1)
+        print('self.image_cap_ratio:', self.image_cap_ratio)
+        print('debug_image:', self.debug_image)
+        print('use_kv_cache:', self.use_kv_cache)
+        print('use_vote_ensemble:', self.use_vote_ensemble)
+        print('ensemble_mode:', self.ensemble_mode)
+        print('ensemble_topk:', self.ensemble_topk)
+
+    def _record_best_step(self, step):
+        s = int(step)
+        self.best_step_counter[s] = self.best_step_counter.get(s, 0) + 1
+
+    def print_best_step_stats(self):
+        if not self.best_step_counter:
+            return
+        total = sum(self.best_step_counter.values())
+        stats = {f'step_{s}': f'{c}/{total}' for s, c in sorted(self.best_step_counter.items())}
+        print('[vote_ensemble] best_step_stats:', stats)
+
+    def _dtw(self, a, b):
+        n, m = len(a), len(b)
+        dist = np.full((n + 1, m + 1), np.inf)
+        dist[0, 0] = 0.0
+        for i in range(1, n + 1):
+            for j in range(1, m + 1):
+                cost = np.linalg.norm(a[i - 1] - b[j - 1])
+                dist[i, j] = cost + min(dist[i - 1, j], dist[i, j - 1], dist[i - 1, j - 1])
+        return dist[n, m]
+
+    def _dtw_pairwise_matrix(self, actions_3d):
+        count = actions_3d.shape[0]
+        matrix = np.zeros((count, count), dtype=np.float64)
+        for i in range(count):
+            for j in range(i + 1, count):
+                distance = self._dtw(actions_3d[i], actions_3d[j])
+                matrix[i, j] = distance
+                matrix[j, i] = distance
+        return matrix
+
+    def _decode_action_pred_from_outputs(self, outputs, last_token_id):
+        eoa_token_index = torch.where(outputs == self.eoa_token_id)[1]
+        if len(eoa_token_index) == 0:
+            return False, None, None
+        orig_outputs = outputs[:, :eoa_token_index[0] + 1].clone()
+        outputs = outputs[:, :eoa_token_index[0] + 1]
+        boa_index = torch.where(outputs == torch.tensor(self.boa_token_id, dtype=outputs.dtype, device=outputs.device))
+        eoa_index = torch.where(outputs == torch.tensor(self.eoa_token_id, dtype=outputs.dtype, device=outputs.device))
+        if len(boa_index[1]) == 0 or len(eoa_index[1]) == 0:
+            print('[phase2 vote] invalid boa/eoa slice')
+            return False, None, None
+        outputs = outputs[:, boa_index[1][0] + 1:eoa_index[1][0]]
+        orig_outputs = orig_outputs[:, boa_index[1][0] + 1:eoa_index[1][0] + 1]
+        last_token_id_tensor = torch.tensor(last_token_id, dtype=outputs.dtype, device=outputs.device)
+        processed_outputs = last_token_id_tensor - outputs
+        action_outputs = self.action_tokenizer.decode(
+            processed_outputs, time_horizon=self.predict_action_frames, action_dim=self.action_dim
+        )
+        action = action_outputs[0]
+        if self.use_norm_single:
+            action = self.unormalize_action_libero10(action)
+        else:
+            action = self.unormalize_action(action)
+        action[..., -1] = np.where(action[..., -1] > 0, 1, -1)
+        action_pred = action[0:1] if self.use_one_step else action
+        return True, action_pred, orig_outputs
+
+    def step(self, obs, goal):
+        if self.debug_image:
+            image = Image.fromarray(obs['full_image'])
+            image.save(f'./image_log/image_origin/obs_{self.count:03d}.jpg')
+
+        image_code, gripper_code = self.preprocess(obs, self.img_size, self.wrist_img_size)
+        if self.use_kv_cache and not self.debug_image:
+            self.image_tokenizer = self.image_tokenizer.cpu()
+            torch.cuda.empty_cache()
+        prompt, neg_prompt = goal, ''
+        video_code = image_code.unsqueeze(1)
+        gripper_code = gripper_code.unsqueeze(1) if self.use_gripper else None
+
+        text_prompt = [self.tokenizer.bos_token + prompt]
+        text_tokens = self.processor.tokenizer(text_prompt)
+        text_tokens = BatchFeature(data={**text_tokens}, tensor_type='pt')
+
+        if self.video_mode:
+            kwargs = dict(mode='VLA_Video', padding='longest')
+            pos_inputs = self.processor.video_process(
+                text=prompt,
+                video_tokens=video_code,
+                gripper_tokens=gripper_code,
+                context_frames=self.context_frames,
+                frames=self.predict_frames,
+                return_tensors='pt',
+                **kwargs,
+            )
+        else:
+            pos_inputs = self.processor.video_process(
+                text=prompt,
+                video_tokens=video_code,
+                gripper_tokens=gripper_code,
+                context_frames=self.context_frames,
+                frames=self.predict_frames,
+                return_tensors='pt',
+                **self.kwargs,
+            )
+            _ = self.processor.video_process(
+                text=neg_prompt,
+                video_tokens=video_code,
+                gripper_tokens=gripper_code,
+                context_frames=self.context_frames,
+                frames=self.predict_frames,
+                return_tensors='pt',
+                **self.kwargs,
+            )
+
+        if self.video_mode:
+            self.add_image(pos_inputs)
+            history = self.get_history()
+            action_history = self.get_action_history()
+            all_input_ids = [text_tokens['input_ids']]
+            all_token_type_ids = [text_tokens['token_type_ids']]
+            all_attention_mask = [text_tokens['attention_mask']]
+
+            for i in range(len(history)):
+                img_input_ids = history[i]['input_ids']
+                img_token_type_ids = history[i]['token_type_ids']
+                img_attention_mask = history[i]['attention_mask']
+                if i == 0:
+                    img_input_ids = img_input_ids[:, :-1]
+                    img_token_type_ids = img_token_type_ids[:, :-1]
+                    img_attention_mask = img_attention_mask[:, :-1]
+
+                if i > 0 and i < len(action_history) + 1 and self.vision_queue.maxsize > 1:
+                    act_input_ids = action_history[i - 1]
+                    act_token_type_ids = torch.zeros_like(act_input_ids)
+                    act_attention_mask = torch.ones_like(act_input_ids)
+                    all_input_ids.extend([img_input_ids, act_input_ids])
+                    all_token_type_ids.extend([img_token_type_ids, act_token_type_ids])
+                    all_attention_mask.extend([img_attention_mask, act_attention_mask])
+                else:
+                    all_input_ids.append(img_input_ids)
+                    all_token_type_ids.append(img_token_type_ids)
+                    all_attention_mask.append(img_attention_mask)
+
+            final_inputs = pos_inputs.copy()
+            final_inputs['input_ids'] = torch.cat(all_input_ids, dim=1)
+            final_inputs['token_type_ids'] = torch.cat(all_token_type_ids, dim=1)
+            final_inputs['attention_mask'] = torch.cat(all_attention_mask, dim=1)
+        else:
+            final_inputs = pos_inputs
+            history = [pos_inputs]
+
+        last_token_id = self.tokenizer.pad_token_id - 1
+        allowed_action_token_ids = list(range(last_token_id - self.action_tokenizer.vocab_size, last_token_id + 1)) + [self.eoa_token_id]
+        allowed_image_token_ids = list(range(151854, 184622)) + [self.img_token_id, self.eof_token_id] + [16, 9, 15, 17, 20]
+        mask_schedule = get_mask_chedule('cosine')
+        temperature = 1
+        seq_len = 747 + 70
+        mask_token_id = 151848
+        input_ids_gen = make_mask(
+            history[0]['input_ids'],
+            mask_token_id,
+            mask_begin=151852,
+            mask_end=151853,
+            new_action_len=70,
+        ).to(self.device)
+        prefix_input_ids = final_inputs['input_ids'].to(self.device)
+        kv_cache = prepare_denoise_kv_cache(self.model, prefix_input_ids) if self.use_kv_cache else None
+        if kv_cache is not None:
+            input_ids = torch.cat([kv_cache['bridge_input_ids'], input_ids_gen], dim=1)
+            kv_attention_mask = _cached_suffix_attention_mask(
+                self.model,
+                kv_cache['cached_prefix_input_ids'],
+                input_ids,
+            )
+            self.kv_cache_hits += 1
+            self.kv_cache_prefix_tokens += kv_cache['cached_prefix_input_ids'].shape[1]
+            self.kv_cache_suffix_tokens += input_ids.shape[1]
+        else:
+            input_ids = torch.cat([prefix_input_ids, input_ids_gen], dim=1).to(self.device)
+            kv_attention_mask = None
+            if self.use_kv_cache:
+                self.kv_cache_misses += 1
+
+        generator = torch.Generator(device=self.device).manual_seed(42)
+        phase2_total = self.steps - self.image_steps_phase1
+        phase2_raw_chunks = []
+
+        with torch.no_grad():
+            start = time.perf_counter()
+            total_steps = self.steps
+            phase1_done = False
+            for step in range(total_steps):
+                ratio = 1.0 * (step + 1) / total_steps
+                image_only = step < self.image_steps_phase1
+                phase2_step = step - self.image_steps_phase1 if not image_only else None
+                input_ids, input_ids_gen, temperature, sampled_ids = denoise_2phase_decoupled_capped(
+                    self.model,
+                    input_ids,
+                    input_ids_gen,
+                    None,
+                    generator,
+                    ratio,
+                    mask_token_id,
+                    mask_schedule,
+                    seq_len,
+                    temperature,
+                    allowed_action_token_ids,
+                    allowed_image_token_ids,
+                    image_only=image_only,
+                    step_info={'step': step, 'total': total_steps},
+                    phase2_step=phase2_step,
+                    phase2_total=phase2_total,
+                    scheduler=self.scheduler,
+                    past_key_values=kv_cache['past_key_values'] if kv_cache is not None else None,
+                    cached_prefix_input_ids=kv_cache['cached_prefix_input_ids'] if kv_cache is not None else None,
+                    kv_attention_mask=kv_attention_mask,
+                )
+
+                if self.use_vote_ensemble and not image_only:
+                    has_eoa, step_action_pred, _ = self._decode_action_pred_from_outputs(sampled_ids, last_token_id)
+                    if has_eoa and step_action_pred is not None:
+                        phase2_raw_chunks.append({
+                            'step': step,
+                            'action': step_action_pred.reshape(-1).astype(np.float32),
+                        })
+
+                if self.debug_image and not image_only and not phase1_done:
+                    phase1_done = True
+                    img_index = torch.where(sampled_ids == torch.tensor(self.img_token_id, dtype=sampled_ids.dtype, device=sampled_ids.device))
+                    eof_index = torch.where(sampled_ids == torch.tensor(self.eof_token_id, dtype=sampled_ids.dtype, device=sampled_ids.device))
+                    if len(img_index[1]) > 0 and len(eof_index[1]) > 0:
+                        image_1 = input_ids_gen.clone()[:, img_index[1][0] + 1:eof_index[1][0]] - self.bov_token_id
+                        image_1 = torch.where(image_1 < 0, torch.tensor(5, device=image_1.device), image_1)
+                        image_1 = image_1.view(-1, 25, 25).cpu()
+                        self.image_tokenizer = self.image_tokenizer.cpu()
+                        with torch.no_grad():
+                            recon = self.image_tokenizer.decode(image_1)
+                            recon_images = self.image_processor.postprocess(recon)['pixel_values']
+                        self.image_tokenizer = self.image_tokenizer.cuda()
+                        for im in recon_images:
+                            im.save(f'./image_log/image_phase1/image_phase1_{self.count:03d}.jpg')
+                            self.count += 1
+
+            outputs = sampled_ids
+            elapsed = time.perf_counter() - start
+            self.inference_time.append(outputs.shape[-1] / elapsed)
+
+        if self.use_vote_ensemble:
+            phase2_mid = self.image_steps_phase1 + phase2_total // 2
+            phase2_raw_chunks = [c for c in phase2_raw_chunks if c['step'] >= phase2_mid]
+            count = len(phase2_raw_chunks)
+            if count >= 2:
+                actions = np.stack([c['action'] for c in phase2_raw_chunks])
+                if self.ensemble_mode.endswith('_dtw'):
+                    dist_matrix = self._dtw_pairwise_matrix(actions.reshape(count, self.predict_action_frames, self.action_dim))
+                else:
+                    diff = actions[:, np.newaxis, :] - actions[np.newaxis, :, :]
+                    dist_matrix = np.linalg.norm(diff, axis=2)
+                np.fill_diagonal(dist_matrix, 0.0)
+                mean_scores = dist_matrix.sum(axis=1) / (count - 1)
+                sorted_indices = np.argsort(mean_scores)
+                if self.ensemble_mode.replace('_dtw', '') == 'topk':
+                    inlier_indices = sorted_indices[:min(self.ensemble_topk, count)]
+                else:
+                    sorted_scores = mean_scores[sorted_indices]
+                    if len(sorted_scores) > 1:
+                        gaps = sorted_scores[1:] - sorted_scores[:-1]
+                        max_gap_idx = int(np.argmax(gaps))
+                        main_cluster_mask = np.zeros(count, dtype=bool)
+                        main_cluster_mask[sorted_indices[:max_gap_idx + 1]] = True
+                    else:
+                        main_cluster_mask = np.ones(count, dtype=bool)
+                    inlier_indices = np.where(main_cluster_mask)[0]
+                if len(inlier_indices) > 1:
+                    inlier_dist = dist_matrix[np.ix_(inlier_indices, inlier_indices)]
+                    np.fill_diagonal(inlier_dist, 0.0)
+                    mean_within_cluster = inlier_dist.sum(axis=1) / (len(inlier_indices) - 1)
+                    best_chunk_idx = inlier_indices[int(np.argmin(mean_within_cluster))]
+                else:
+                    best_chunk_idx = inlier_indices[0]
+                action_pred = phase2_raw_chunks[best_chunk_idx]['action'].reshape(self.predict_action_frames, self.action_dim)
+                self._record_best_step(phase2_raw_chunks[best_chunk_idx]['step'])
+                orig_outputs = outputs
+            else:
+                has_eoa, action_pred, orig_outputs = self._decode_action_pred_from_outputs(outputs, last_token_id)
+                if not has_eoa or action_pred is None or orig_outputs is None:
+                    has_eoa, action_pred, orig_outputs = self._decode_action_pred_from_outputs(
+                        torch.cat([
+                            outputs,
+                            torch.tensor(self.eoa_token_id, dtype=outputs.dtype, device=outputs.device).view(1, 1),
+                        ], dim=1),
+                        last_token_id,
+                    )
+        else:
+            has_eoa, action_pred, orig_outputs = self._decode_action_pred_from_outputs(outputs, last_token_id)
+            if not has_eoa or action_pred is None or orig_outputs is None:
+                print('find no eoa')
+                has_eoa, action_pred, orig_outputs = self._decode_action_pred_from_outputs(
+                    torch.cat([
+                        outputs,
+                        torch.tensor(self.eoa_token_id, dtype=outputs.dtype, device=outputs.device).view(1, 1),
+                    ], dim=1),
+                    last_token_id,
+                )
+
+        if self.video_mode and orig_outputs is not None:
+            self.add_action(orig_outputs.detach().cpu())
+        self.rollout_step_counter += 1
+        return action_pred
+

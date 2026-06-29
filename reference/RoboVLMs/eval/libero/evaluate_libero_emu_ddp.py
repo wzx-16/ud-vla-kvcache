@@ -31,7 +31,7 @@ import torch
 import torch.distributed as dist
 # from robovlms.utils.config_utils import load_config
 
-from model_wrapper_emu import EmuVLAModel, EmuVLAModel_i_ia_dis,EmuVLAModel_i_ia_dis_2stage
+from model_wrapper_emu import EmuVLAModel, EmuVLAModel_i_ia_dis, EmuVLAModel_i_ia_dis_2stage, EmuVLAModel_i_ia_dis_2phase_decoupled_capped
 from libero_utils import save_rollout_gif, get_libero_image, get_episode_length, get_libero_wrist_image, quat2axisangle
 from libero_utils import get_libero_dummy_action, get_libero_env
 from libero.libero import benchmark
@@ -79,6 +79,7 @@ def evaluate(
     resize_size=256,
     num_trials_per_task=50,
     num_steps_wait=10,
+    max_tasks=None,
     local_log_dir=None,
     task_suite_name="libero_object",
     local_rank=0,
@@ -102,7 +103,8 @@ def evaluate(
     # Start evaluation
     total_episodes, total_successes = 0, 0
     task_successes_dict = {}
-    for task_id in range(num_tasks_in_suite):
+    task_limit = num_tasks_in_suite if max_tasks is None else min(max_tasks, num_tasks_in_suite)
+    for task_id in range(task_limit):
         # Get task
         task = task_suite.get_task(task_id)
 
@@ -223,6 +225,14 @@ def evaluate(
             log_file.write(
                 f"# successes: {total_successes} ({total_successes / total_episodes * 100:.1f}%)\n"
             )
+            if hasattr(model, "kv_cache_hits"):
+                kv_msg = (
+                    f"KV cache hits/misses: {model.kv_cache_hits}/{model.kv_cache_misses}; "
+                    f"cached_prefix_tokens={model.kv_cache_prefix_tokens}; "
+                    f"suffix_tokens={model.kv_cache_suffix_tokens}"
+                )
+                logger.info(kv_msg)
+                log_file.write(kv_msg + "\n")
             log_file.flush()
 
         # Log final results
@@ -334,6 +344,20 @@ def parser_args():
     parser.add_argument("--window_size", type=int, default=1)
     parser.add_argument("--action_chunk", type=int, default=10)
     parser.add_argument("--max_action_len", type=int, default=70)
+    parser.add_argument("--use_vote_ensemble", default=False, type=lambda x: str(x).lower() in ["true", "1", "yes"], help="Enable vote ensemble (use last denoising step if False)")
+    parser.add_argument("--dis_i2a_2phase_decoupled_capped", action="store_true")
+    parser.add_argument("--image_steps_phase1", default=32, type=int, help="Phase 1 steps (image denoising only)")
+    parser.add_argument("--image_cap_ratio", default=0.5, type=float, help="max ratio of image tokens to reveal")
+    parser.add_argument("--ensemble_mode", default="lasthalf_maxgap",
+            choices=["topk", "lasthalf_maxgap", "topk_dtw", "lasthalf_maxgap_dtw"],
+            help="vote-ensemble cluster selection + distance: *_dtw variants use DTW instead of Euclidean")
+    parser.add_argument("--ensemble_topk", default=5, type=int,
+        help="k for ensemble_mode=topk (clamped to K)")
+    parser.add_argument("--debug_image", default=False, type=bool, help="Save debug images (input and reconstructed output)")
+    parser.add_argument("--disable_kv_cache", action="store_true", help="Disable KV cache and vision-tokenizer offload for baseline timing.")
+    parser.add_argument("--num_trials_per_task", type=int, default=50, help="Number of LIBERO initial states to evaluate per task.")
+    parser.add_argument("--num_steps_wait", type=int, default=10, help="Number of initial no-op simulator steps.")
+    parser.add_argument("--max_tasks", type=int, default=None, help="Optional cap on the number of LIBERO tasks to evaluate.")
     args = parser.parse_args()
     return args
 
@@ -375,6 +399,26 @@ def main():
             action_chunk=args.action_chunk,
             max_action_len=args.max_action_len,
         )
+    elif args.dis_i2a_2phase_decoupled_capped:
+        model = EmuVLAModel_i_ia_dis_2phase_decoupled_capped(
+            emu_hub=args.emu_hub,
+            vq_hub=args.vq_hub,
+            vision_hub=args.vision_hub,
+            device=torch.device("cuda"),
+            window_size=args.window_size,
+            fast_path=args.action_tokenizer,
+            use_norm_single=args.use_norm_single,
+            action_chunk=args.action_chunk,
+            max_action_len=args.max_action_len,
+            steps=args.steps,
+            image_steps_phase1=args.image_steps_phase1,
+            image_cap_ratio=args.image_cap_ratio,
+            debug_image=args.debug_image,
+            use_vote_ensemble=args.use_vote_ensemble,
+            ensemble_mode=args.ensemble_mode,
+            ensemble_topk=args.ensemble_topk,
+            use_kv_cache=not args.disable_kv_cache,
+        )
 
     else:
         model = EmuVLAModel(
@@ -405,6 +449,9 @@ def main():
         model,
         task_suite_name=args.task_suite_name,
         local_log_dir=eval_log_dir,
+        num_trials_per_task=args.num_trials_per_task,
+        num_steps_wait=args.num_steps_wait,
+        max_tasks=args.max_tasks,
         debug=args.debug,
         local_rank=args.local_rank,
         world_size=args.world_size,
@@ -418,7 +465,23 @@ def main():
     print("speed_mean:", speed_mean)
     print("speed_min:", speed_min)
     print("speed_max:", speed_max)
-    json.dump({"speed_mean": speed_mean, "speed_min": speed_min, "speed_max": speed_max}, open(os.path.join(eval_log_dir, f"speed_info.json"), "w"))
+    speed_info = {
+        "speed_mean": float(speed_mean),
+        "speed_min": float(speed_min),
+        "speed_max": float(speed_max),
+        "inference_time": [float(x) for x in model.inference_time],
+    }
+    if hasattr(model, "kv_cache_hits"):
+        speed_info.update({
+            "use_kv_cache": bool(getattr(model, "use_kv_cache", False)),
+            "kv_cache_hits": model.kv_cache_hits,
+            "kv_cache_misses": model.kv_cache_misses,
+            "kv_cache_prefix_tokens": model.kv_cache_prefix_tokens,
+            "kv_cache_suffix_tokens": model.kv_cache_suffix_tokens,
+        })
+        print("kv_cache_hits:", model.kv_cache_hits)
+        print("kv_cache_misses:", model.kv_cache_misses)
+    json.dump(speed_info, open(os.path.join(eval_log_dir, f"speed_info.json"), "w"))
 
 
 if __name__ == "__main__":
