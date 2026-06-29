@@ -15,3 +15,5 @@ reference/RoboVLMs/cache/
 reference/RoboVLMs/log/
 reference/RoboVLMs/real_inpainting/
 reference/LIBERO
+*.pyc
+__pycache__/

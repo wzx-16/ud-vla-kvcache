@@ -980,6 +980,8 @@ def denoise_image(
             use_cache=True,
         )
     else:
+        if attention_mask is None:
+            attention_mask = _full_denoise_attention_mask(model, input_ids)
         logits = forward(model, input_ids, attention_mask=attention_mask)
     logits = logits[:, -(seq_len + 1):-1, :]
     # print("logits.shape:", logits.shape)
@@ -1070,6 +1072,8 @@ def denoise_action(
             use_cache=True,
         )
     else:
+        if attention_mask is None:
+            attention_mask = _full_denoise_attention_mask(model, input_ids)
         logits = forward(model, input_ids, attention_mask=attention_mask)
     if use_kv_cache and input_ids.shape[1] == seq_len:
         if prefix_next_logits is None:
@@ -1206,6 +1210,50 @@ def _prefix_cache_attention_mask(model, input_ids):
         except Exception as exc:
             _warn_kv_once('prefix_bidir_to_causal', f'[kv-cache] falling back to causal prefix mask: {exc}')
             return _causal_attention_bias(input_ids, dtype)
+    return torch.ones_like(input_ids)
+
+
+def _full_denoise_attention_mask(model, input_ids):
+    base_model = getattr(model, 'model', None)
+    dtype = model.dtype
+    if base_model is not None and getattr(base_model, 'use_blockwise_attn_mask', False):
+        try:
+            return build_blockwise_attn_mask_v3(
+                input_ids,
+                boi_token_id=151852,
+                eoi_token_id=151853,
+                pad_token_id=151643,
+                boa_token_id=151844,
+                eoa_token_id=151845,
+                include_boundary_as_image=True,
+                return_bool_mask=False,
+                past_key_values_length=0,
+            ).to(dtype=dtype)
+        except Exception as exc:
+            _warn_kv_once('full_v3_to_legacy', f'[attention-mask] falling back to legacy full mask: {exc}')
+            return emu3_build_blockwise_attn_mask(
+                input_ids,
+                boi_token_id=151852,
+                eoi_token_id=151853,
+                pad_token_id=151643,
+                boa_token_id=151844,
+                eoa_token_id=151845,
+                include_boundary_as_image=True,
+                return_bool_mask=False,
+                past_key_values_length=0,
+            ).to(dtype=dtype)
+    if base_model is not None and getattr(base_model, 'use_bidirectional_attn_mask', False):
+        return attn_mask_image_blocks_bidir_after_second(
+            input_ids,
+            boi_token_id=151852,
+            eoi_token_id=151853,
+            pad_token_id=151643,
+            boa_token_id=151844,
+            eoa_token_id=151845,
+            include_boundary_as_image=True,
+            return_bool_mask=False,
+            past_key_values_length=0,
+        ).to(dtype=dtype)
     return torch.ones_like(input_ids)
 
 

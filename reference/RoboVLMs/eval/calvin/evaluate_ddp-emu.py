@@ -31,6 +31,18 @@ import hydra
 from omegaconf import OmegaConf
 from termcolor import colored
 import numpy as np
+if not hasattr(np, "float_"):
+    np.float_ = np.float64
+if not hasattr(np, "complex_"):
+    np.complex_ = np.complex128
+if not hasattr(np, "int"):
+    np.int = int
+if not hasattr(np, "float"):
+    np.float = float
+if not hasattr(np, "complex"):
+    np.complex = complex
+if not hasattr(np, "bool"):
+    np.bool = bool
 sys.path.insert(0, Path(__file__).absolute().parents[2].as_posix())
 import torch.multiprocessing as mp
 
