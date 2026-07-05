@@ -999,6 +999,95 @@ def _causal_attention_bias(input_ids, dtype):
     return bias.masked_fill_(bias.bool(), float('-inf')).to(dtype=dtype)
 
 
+def _build_blockwise_attn_mask_v4(
+    sequence,
+    boi_token_id=151852,
+    boa_token_id=151844,
+    pad_token_id=151643,
+    return_bool_mask=False,
+    past_key_values_length=0,
+    allow_missing_boa=True,
+):
+    B, L = sequence.shape
+    device = sequence.device
+    P = int(past_key_values_length)
+
+    is_pad = sequence == pad_token_id
+    nonpad = ~is_pad
+    has_valid_tokens = nonpad.any(dim=-1)
+
+    boi_mask = sequence == boi_token_id
+    boa_mask = sequence == boa_token_id
+
+    if has_valid_tokens.any():
+        if not boi_mask.any(dim=-1)[has_valid_tokens].all():
+            raise ValueError("Cannot find BOI token in some valid sequences.")
+        if not allow_missing_boa and not boa_mask.any(dim=-1)[has_valid_tokens].all():
+            raise ValueError("Cannot find BOA token in some valid sequences.")
+
+    text_end = torch.argmax(boi_mask.to(torch.uint8), dim=-1, keepdim=True)
+    first_boa = torch.argmax(boa_mask.to(torch.uint8), dim=-1, keepdim=True)
+    valid_len = nonpad.long().sum(dim=-1, keepdim=True)
+    has_boa = boa_mask.any(dim=-1, keepdim=True)
+    action_start = torch.where(has_boa, first_boa, valid_len)
+
+    image_len = action_start - text_end
+    if has_valid_tokens.any():
+        valid_image_len = image_len[has_valid_tokens]
+        if (valid_image_len <= 0).any():
+            raise ValueError(
+                f"Invalid image region: action_start ({action_start}) <= text_end ({text_end})"
+            )
+        if (valid_image_len % 2 != 0).any():
+            raise ValueError("Image region length should be even.")
+
+    image_mid = text_end + image_len // 2
+    pos = torch.arange(L, device=device).unsqueeze(0)
+
+    is_block1 = (pos >= 0) & (pos < text_end)
+    is_block2 = (pos >= text_end) & (pos < image_mid)
+    is_block3 = (pos >= image_mid) & (pos < action_start)
+    is_block4 = (pos >= action_start) & (pos < L)
+
+    block_id = (
+        (is_block1 * 1) + (is_block2 * 2) + (is_block3 * 3) + (is_block4 * 4)
+    )
+    block_type = (is_block1 * 0) + ((is_block2 | is_block3) * 1) + (is_block4 * 2)
+    block_id = torch.where(nonpad, block_id, 0)
+    block_type = torch.where(nonpad, block_type, -1)
+
+    query_block = block_id.unsqueeze(-1)
+    key_block = block_id.unsqueeze(1)
+    query_type = block_type.unsqueeze(-1)
+    nonpad_cols = nonpad.unsqueeze(1)
+
+    same_block = (query_block == key_block) & (query_block > 0)
+    prev_block = (key_block < query_block) & (key_block > 0)
+    tril = torch.tril(torch.ones((L, L), dtype=torch.bool, device=device)).unsqueeze(0)
+
+    same_text_causal = same_block & (query_type == 0) & tril
+    same_image_action_bidir = same_block & ((query_type == 1) | (query_type == 2))
+    allowed_cur = (same_text_causal | same_image_action_bidir | prev_block) & nonpad_cols
+    allowed_cur = torch.where(is_pad.unsqueeze(-1), nonpad_cols, allowed_cur)
+
+    bad_rows = (~allowed_cur.any(dim=-1)) & nonpad
+    if bad_rows.any():
+        raise RuntimeError(
+            f"Non-pad query rows are fully blocked. num_bad={bad_rows.sum().item()}"
+        )
+
+    if P > 0:
+        allowed_past = torch.ones((B, L, P), dtype=torch.bool, device=device)
+        allowed_full = torch.cat([allowed_past, allowed_cur], dim=-1)
+    else:
+        allowed_full = allowed_cur
+
+    mask4d = allowed_full.unsqueeze(1)
+    if return_bool_mask:
+        return mask4d
+    return (~mask4d).to(torch.float32).masked_fill_((~mask4d), float("-inf"))
+
+
 def _prefix_cache_attention_mask(model, input_ids):
     base_model = getattr(model, 'model', None)
     dtype = model.dtype
@@ -1044,16 +1133,14 @@ def _cached_suffix_attention_mask(model, cached_prefix_input_ids, cached_input_i
     dtype = model.dtype
     if base_model is not None and getattr(base_model, 'use_blockwise_attn_mask', False):
         try:
-            mask = build_blockwise_attn_mask_v3(
+            mask = _build_blockwise_attn_mask_v4(
                 full_input_ids,
                 boi_token_id=151852,
-                eoi_token_id=151853,
-                pad_token_id=151643,
                 boa_token_id=151844,
-                eoa_token_id=151845,
-                include_boundary_as_image=True,
+                pad_token_id=151643,
                 return_bool_mask=False,
                 past_key_values_length=0,
+                allow_missing_boa=True,
             )
         except Exception as exc:
             print(f'[kv-cache] falling back to legacy blockwise suffix mask: {exc}', flush=True)
