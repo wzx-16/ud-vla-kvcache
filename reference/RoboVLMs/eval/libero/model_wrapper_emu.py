@@ -835,12 +835,26 @@ def denoise_image(
     temperature=1,
     allowed_action_token_ids=None,
     allowed_image_token_ids=None,
+    past_key_values=None,
+    cached_prefix_input_ids=None,
+    kv_attention_mask=None,
     # eoa_index=None,
     ):
     
 
-
-    logits = forward(model, input_ids, attention_mask=attention_mask)
+    use_kv_cache = past_key_values is not None and cached_prefix_input_ids is not None
+    if use_kv_cache:
+        if kv_attention_mask is None:
+            kv_attention_mask = _cached_suffix_attention_mask(model, cached_prefix_input_ids, input_ids)
+        logits = forward(
+            model,
+            input_ids,
+            attention_mask=kv_attention_mask,
+            past_key_values=past_key_values,
+            use_cache=True,
+        )
+    else:
+        logits = forward(model, input_ids, attention_mask=attention_mask)
     logits = logits[:, -(seq_len + 1):-1, :]
     # print("logits.shape:", logits.shape)
     # if allowed_action_token_ids is not None:
@@ -900,6 +914,10 @@ def denoise_action(
     seq_len=70, 
     temperature=1,
     allowed_action_token_ids=None,
+    past_key_values=None,
+    cached_prefix_input_ids=None,
+    kv_attention_mask=None,
+    prefix_next_logits=None,
 
     # eoa_index=None,
     ):
@@ -913,8 +931,27 @@ def denoise_action(
         input_ids[:,-seq_len+eoa_index+1:]=mask_token_id
         
 
-    logits = forward(model, input_ids, attention_mask=attention_mask)
-    logits = logits[:, -(seq_len + 1):-1, :]
+    use_kv_cache = past_key_values is not None and cached_prefix_input_ids is not None
+    if use_kv_cache:
+        if kv_attention_mask is None:
+            kv_attention_mask = _cached_suffix_attention_mask(model, cached_prefix_input_ids, input_ids)
+        logits = forward(
+            model,
+            input_ids,
+            attention_mask=kv_attention_mask,
+            past_key_values=past_key_values,
+            use_cache=True,
+        )
+    else:
+        logits = forward(model, input_ids, attention_mask=attention_mask)
+    if use_kv_cache and input_ids.shape[1] == seq_len:
+        if prefix_next_logits is None:
+            prefix_next_logits = torch.zeros_like(logits[:, :1, :])
+        else:
+            prefix_next_logits = prefix_next_logits.to(device=logits.device, dtype=logits.dtype)
+        logits = torch.cat([prefix_next_logits, logits[:, :seq_len - 1, :]], dim=1)
+    else:
+        logits = logits[:, -(seq_len + 1):-1, :]
     # print("logits.shape:", logits.shape)
     if allowed_action_token_ids is not None:
         mask = torch.full_like(logits, float('-inf'))
@@ -1193,6 +1230,50 @@ def prepare_denoise_kv_cache(model, prefix_input_ids):
         'bridge_input_ids': bridge_input_ids,
     }
 
+def _trim_past_key_values(past_key_values, trim_tokens):
+    if trim_tokens <= 0:
+        return past_key_values
+    if hasattr(past_key_values, 'delete_false_key_value'):
+        past_key_values.delete_false_key_value(trim_tokens)
+        return past_key_values
+    trimmed = []
+    for layer in past_key_values:
+        key, value = layer[:2]
+        new_layer = (key[..., :-trim_tokens, :], value[..., :-trim_tokens, :])
+        if len(layer) > 2:
+            new_layer = new_layer + tuple(layer[2:])
+        trimmed.append(new_layer)
+    return tuple(trimmed)
+
+def prepare_action_denoise_kv_cache(model, base_kv_cache, image_suffix_input_ids, action_input_ids):
+    if base_kv_cache is None or image_suffix_input_ids.shape[1] < 1:
+        return None
+    action_len = action_input_ids.shape[1]
+    combined_input_ids = torch.cat([image_suffix_input_ids, action_input_ids], dim=1)
+    try:
+        attention_mask = _cached_suffix_attention_mask(
+            model,
+            base_kv_cache['cached_prefix_input_ids'],
+            combined_input_ids,
+        )
+        outputs = model(
+            input_ids=combined_input_ids,
+            attention_mask=attention_mask,
+            past_key_values=base_kv_cache['past_key_values'],
+            use_cache=True,
+        )
+    except Exception as exc:
+        print(f'[kv-cache] action cache disabled for this step: {type(exc).__name__}: {exc}', flush=True)
+        return None
+    return {
+        'past_key_values': _trim_past_key_values(outputs['past_key_values'], action_len),
+        'cached_prefix_input_ids': torch.cat(
+            [base_kv_cache['cached_prefix_input_ids'], image_suffix_input_ids],
+            dim=1,
+        ),
+        'prefix_next_logits': outputs['logits'][:, image_suffix_input_ids.shape[1] - 1:image_suffix_input_ids.shape[1], :].detach(),
+    }
+
 def log(t, eps=1e-20):
     return torch.log(t.clamp(min=eps))
 
@@ -1255,6 +1336,15 @@ class EmuVLAModel_i_ia_dis_2stage(EmuVLAModel):
         self.wrist_img_size=kwargs.get("wrist_img_size",(80,80))
         self.action_steps=kwargs.get("action_steps",24)
         self.image_steps=kwargs.get("image_steps",64)
+        self.use_kv_cache=kwargs.get("use_kv_cache",True)
+        self.kv_cache_hits=0
+        self.kv_cache_misses=0
+        self.kv_cache_prefix_tokens=0
+        self.kv_cache_suffix_tokens=0
+        self.action_kv_cache_hits=0
+        self.action_kv_cache_misses=0
+        self.action_kv_cache_prefix_tokens=0
+        self.action_kv_cache_suffix_tokens=0
         logger.info(f"self.window_size:{self.window_size}")
         logger.info(f"self.predict_action_frames:{self.predict_action_frames}")
         logger.info(f"self.max_new_tokens:{self.max_new_tokens}")
@@ -1267,6 +1357,7 @@ class EmuVLAModel_i_ia_dis_2stage(EmuVLAModel):
         logger.info(f"fast_path:{self.fast_path}")
         logger.info(f"action_steps:{self.action_steps}")
         logger.info(f"image_steps:{self.image_steps}")
+        logger.info(f"use_kv_cache:{self.use_kv_cache}")
     def step(self, image, goal):
         """Step function."""
         score_all=[]
@@ -1371,7 +1462,7 @@ class EmuVLAModel_i_ia_dis_2stage(EmuVLAModel):
             uncond_input_ids = None
             mask_token_id=151848
             top_k=None
-            input_ids=final_inputs['input_ids'].to(self.device)
+            prefix_input_ids=final_inputs['input_ids'].to(self.device)
 
 
 
@@ -1380,8 +1471,20 @@ class EmuVLAModel_i_ia_dis_2stage(EmuVLAModel):
             noise_schedule = mask_schedule
             
             with torch.no_grad():
+                kv_cache = prepare_denoise_kv_cache(self.model, prefix_input_ids) if self.use_kv_cache else None
+                if kv_cache is not None:
+                    self.kv_cache_hits += 1
+                    self.kv_cache_prefix_tokens += kv_cache['cached_prefix_input_ids'].shape[1]
+                elif self.use_kv_cache:
+                    self.kv_cache_misses += 1
+
                 input_ids_gen = make_mask_image(history[0]['input_ids'], mask_token_id,mask_begin=151852,mask_end=151853).to(self.device)
-                input_ids=torch.cat([input_ids,input_ids_gen],dim=1).to(self.device)
+                if kv_cache is not None:
+                    input_ids=torch.cat([kv_cache['bridge_input_ids'],input_ids_gen],dim=1).to(self.device)
+                    kv_attention_mask = _cached_suffix_attention_mask(self.model, kv_cache['cached_prefix_input_ids'], input_ids)
+                else:
+                    input_ids=torch.cat([prefix_input_ids,input_ids_gen],dim=1).to(self.device)
+                    kv_attention_mask = None
                 start = time.perf_counter()
                 iamge_steps=self.image_steps
                 seq_len=747
@@ -1400,12 +1503,41 @@ class EmuVLAModel_i_ia_dis_2stage(EmuVLAModel):
                         seq_len,
                         temperature,
                         allowed_action_token_ids,
-                        allowed_image_token_ids,    
+                        allowed_image_token_ids,
+                        past_key_values=kv_cache['past_key_values'] if kv_cache is not None else None,
+                        cached_prefix_input_ids=kv_cache['cached_prefix_input_ids'] if kv_cache is not None else None,
+                        kv_attention_mask=kv_attention_mask,
                         )
                 input_ids[:,-seq_len:] = sampled_ids#
+                image_suffix_input_ids = input_ids
                 # print("sampled_ids:",sampled_ids)
                 input_ids_gen=make_mask_action(mask_token_id,new_action_len=70).to(self.device)
-                input_ids=torch.cat([input_ids,input_ids_gen],dim=1).to(self.device)
+                action_kv_cache = prepare_action_denoise_kv_cache(
+                    self.model,
+                    kv_cache,
+                    image_suffix_input_ids,
+                    input_ids_gen,
+                ) if kv_cache is not None else None
+                if action_kv_cache is not None:
+                    self.action_kv_cache_hits += 1
+                    self.action_kv_cache_prefix_tokens += action_kv_cache['cached_prefix_input_ids'].shape[1]
+                    active_action_kv_cache = action_kv_cache
+                else:
+                    active_action_kv_cache = kv_cache
+                    if kv_cache is not None:
+                        self.action_kv_cache_misses += 1
+
+                if action_kv_cache is not None:
+                    input_ids=input_ids_gen.clone().to(self.device)
+                    kv_attention_mask = _cached_suffix_attention_mask(self.model, action_kv_cache['cached_prefix_input_ids'], input_ids)
+                    self.action_kv_cache_suffix_tokens += input_ids.shape[1]
+                else:
+                    input_ids=torch.cat([image_suffix_input_ids,input_ids_gen],dim=1).to(self.device)
+                    if kv_cache is not None:
+                        kv_attention_mask = _cached_suffix_attention_mask(self.model, kv_cache['cached_prefix_input_ids'], input_ids)
+                        self.kv_cache_suffix_tokens += input_ids.shape[1]
+                    else:
+                        kv_attention_mask = None
                 action_steps=self.action_steps
                 seq_len=70
                 for step in range(action_steps):
@@ -1423,6 +1555,10 @@ class EmuVLAModel_i_ia_dis_2stage(EmuVLAModel):
                         seq_len,
                         temperature,
                         allowed_action_token_ids,
+                        past_key_values=active_action_kv_cache['past_key_values'] if active_action_kv_cache is not None else None,
+                        cached_prefix_input_ids=active_action_kv_cache['cached_prefix_input_ids'] if active_action_kv_cache is not None else None,
+                        kv_attention_mask=kv_attention_mask,
+                        prefix_next_logits=active_action_kv_cache.get('prefix_next_logits') if active_action_kv_cache is not None else None,
                         )
                 # print("sampled_ids.shape:",sampled_ids.shape)
                 outputs=sampled_ids
@@ -2044,4 +2180,3 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled_capped(EmuVLAModel):
             self.add_action(orig_outputs.detach().cpu())
         self.rollout_step_counter += 1
         return action_pred
-

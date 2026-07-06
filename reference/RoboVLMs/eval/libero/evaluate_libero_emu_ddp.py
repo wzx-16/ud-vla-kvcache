@@ -231,6 +231,12 @@ def evaluate(
                     f"cached_prefix_tokens={model.kv_cache_prefix_tokens}; "
                     f"suffix_tokens={model.kv_cache_suffix_tokens}"
                 )
+                if hasattr(model, "action_kv_cache_hits"):
+                    kv_msg += (
+                        f"; action_cache_hits/misses={model.action_kv_cache_hits}/{model.action_kv_cache_misses}; "
+                        f"action_cached_prefix_tokens={model.action_kv_cache_prefix_tokens}; "
+                        f"action_suffix_tokens={model.action_kv_cache_suffix_tokens}"
+                    )
                 logger.info(kv_msg)
                 log_file.write(kv_msg + "\n")
             log_file.flush()
@@ -385,6 +391,9 @@ def main():
             denoise_steps=args.steps,
             use_norm_single=args.use_norm_single,
             fast_path=args.action_tokenizer,
+            action_chunk=args.action_chunk,
+            max_action_len=args.max_action_len,
+            use_kv_cache=not args.disable_kv_cache,
         )
     elif args.dis_i2a:
         model = EmuVLAModel_i_ia_dis(
@@ -479,6 +488,15 @@ def main():
             "kv_cache_prefix_tokens": model.kv_cache_prefix_tokens,
             "kv_cache_suffix_tokens": model.kv_cache_suffix_tokens,
         })
+        if hasattr(model, "action_kv_cache_hits"):
+            speed_info.update({
+                "action_kv_cache_hits": model.action_kv_cache_hits,
+                "action_kv_cache_misses": model.action_kv_cache_misses,
+                "action_kv_cache_prefix_tokens": model.action_kv_cache_prefix_tokens,
+                "action_kv_cache_suffix_tokens": model.action_kv_cache_suffix_tokens,
+            })
+            print("action_kv_cache_hits:", model.action_kv_cache_hits)
+            print("action_kv_cache_misses:", model.action_kv_cache_misses)
         print("kv_cache_hits:", model.kv_cache_hits)
         print("kv_cache_misses:", model.kv_cache_misses)
     json.dump(speed_info, open(os.path.join(eval_log_dir, f"speed_info.json"), "w"))
