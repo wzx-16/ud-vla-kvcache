@@ -65,10 +65,28 @@ def world_info_from_env():
 
     return local_rank, global_rank, world_size
 
+def render_device_from_env():
+    explicit_render_device = os.environ.get("MUJOCO_EGL_DEVICE_ID") or os.environ.get("EGL_VISIBLE_DEVICES")
+    if explicit_render_device:
+        return explicit_render_device.split(",")[0].strip()
+
+    cuda_visible_devices = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if cuda_visible_devices:
+        devices = [d.strip() for d in cuda_visible_devices.split(",") if d.strip()]
+        local_rank = int(os.environ.get("LOCAL_RANK", 0))
+        if devices:
+            return devices[local_rank] if local_rank < len(devices) else devices[0]
+
+    return os.environ["LOCAL_RANK"]
+
 def setup():
     dist.init_process_group(backend="nccl")
-    os.environ["EGL_VISIBLE_DEVICES"] = os.environ["LOCAL_RANK"]
+    render_device = render_device_from_env()
+    os.environ["EGL_VISIBLE_DEVICES"] = os.environ.get("EGL_VISIBLE_DEVICES", render_device)
+    os.environ["MUJOCO_EGL_DEVICE_ID"] = os.environ.get("MUJOCO_EGL_DEVICE_ID", render_device)
     logger.info(f"LOCAL_RANK: {os.environ['LOCAL_RANK']}")
+    logger.info(f"EGL_VISIBLE_DEVICES: {os.environ['EGL_VISIBLE_DEVICES']}")
+    logger.info(f"MUJOCO_EGL_DEVICE_ID: {os.environ['MUJOCO_EGL_DEVICE_ID']}")
     torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
 
 

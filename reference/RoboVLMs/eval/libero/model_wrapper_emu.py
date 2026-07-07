@@ -1692,6 +1692,13 @@ def _sample_logits_in_chunks(logits, generator=None, chunk_size=64):
         del probs
     return torch.cat(sampled_chunks, dim=1), torch.cat(selected_prob_chunks, dim=1)
 
+def _restrict_logits_to_allowed_ids_(logits, allowed_token_ids):
+    allowed_token_ids = torch.as_tensor(allowed_token_ids, dtype=torch.long, device=logits.device)
+    allowed_logits = logits.index_select(2, allowed_token_ids).clone()
+    logits.fill_(-float("inf"))
+    logits.index_copy_(2, allowed_token_ids, allowed_logits)
+    return logits
+
 class DenoiseScheduler:
     def __init__(self, mode='baseline', image_len=747, action_len=70, image_cap_ratio=0.5):
         self.mode = mode
@@ -1734,6 +1741,8 @@ def denoise_2phase_decoupled_capped(
     kv_attention_mask=None,
 ):
     use_kv_cache = past_key_values is not None and cached_prefix_input_ids is not None
+    image_len = seq_len - 70
+    action_len = 70
     eoa_index_tuple = torch.where(input_ids_gen == 151845)
     if len(eoa_index_tuple[1]) > 0:
         eoa_index = eoa_index_tuple[1][0]
@@ -1743,64 +1752,90 @@ def denoise_2phase_decoupled_capped(
         else:
             input_ids[:, -seq_len + eoa_index + 1:] = mask_token_id
 
-    if use_kv_cache:
-        if kv_attention_mask is None:
-            kv_attention_mask = _cached_suffix_attention_mask(model, cached_prefix_input_ids, input_ids)
-        logits = forward(
-            model,
-            input_ids,
-            attention_mask=kv_attention_mask,
-            past_key_values=past_key_values,
-            use_cache=True,
+    if image_only:
+        if use_kv_cache:
+            # Phase 1 only needs logits for image tokens. Keep the bridge token and
+            # BOA boundary, but skip the action-mask tail entirely.
+            image_input_ids = input_ids[:, :image_len + 2]
+            image_attention_mask = _cached_suffix_attention_mask(
+                model,
+                cached_prefix_input_ids,
+                image_input_ids,
+            )
+            logits = forward(
+                model,
+                image_input_ids,
+                attention_mask=image_attention_mask,
+                past_key_values=past_key_values,
+                use_cache=True,
+            )
+            logits = logits[:, :image_len, :]
+        else:
+            image_input_ids = input_ids[:, :-(action_len - 1)]
+            logits = forward(model, image_input_ids, attention_mask=attention_mask)
+            logits = logits[:, -(image_len + 2):-2, :]
+
+        if allowed_image_token_ids is not None:
+            _restrict_logits_to_allowed_ids_(logits, allowed_image_token_ids)
+
+        sampled_image_ids, selected_probs = _sample_logits_in_chunks(logits, generator=generator)
+        unknown_map = input_ids_gen == mask_token_id
+        image_unknown_map = unknown_map[:, :image_len]
+        sampled_image_ids = torch.where(
+            image_unknown_map,
+            sampled_image_ids,
+            input_ids_gen[:, :image_len],
         )
-        logits = logits[:, :-1, :]
-    else:
-        logits = forward(model, input_ids, attention_mask=attention_mask)
-        logits = logits[:, -(seq_len + 1):-1, :]
-
-    if image_only:
-        if allowed_image_token_ids is not None:
-            mask = torch.full_like(logits[:, :-70, :], float('-inf'))
-            allowed_image_token_ids_tensor = torch.tensor(allowed_image_token_ids, device=logits.device)
-            mask[:, :, allowed_image_token_ids_tensor] = 0
-            logits[:, :-70, :] += mask
-    else:
-        if allowed_action_token_ids is not None:
-            mask = torch.full_like(logits[:, -70:, :], float('-inf'))
-            allowed_action_token_ids_tensor = torch.tensor(allowed_action_token_ids, device=logits.device)
-            mask[:, :, allowed_action_token_ids_tensor] = 0
-            logits[:, -70:, :] += mask
-        if allowed_image_token_ids is not None:
-            mask = torch.full_like(logits[:, :-70, :], float('-inf'))
-            allowed_image_token_ids_tensor = torch.tensor(allowed_image_token_ids, device=logits.device)
-            mask[:, :, allowed_image_token_ids_tensor] = 0
-            logits[:, :-70, :] += mask
-
-    sampled_ids, selected_probs = _sample_logits_in_chunks(logits, generator=generator)
-
-    unknown_map = input_ids_gen == mask_token_id
-    sampled_ids = torch.where(unknown_map, sampled_ids, input_ids_gen)
-
-    image_len = seq_len - 70
-    action_len = 70
-    if image_only:
+        sampled_ids = input_ids_gen.clone()
+        sampled_ids[:, :image_len] = sampled_image_ids
         sampled_ids[:, image_len + 1:] = mask_token_id
 
-    mask_ratio = noise_schedule(torch.tensor(ratio))
-    selected_probs = torch.where(unknown_map, selected_probs, torch.finfo(selected_probs.dtype).max)
+        mask_ratio = noise_schedule(torch.tensor(ratio))
+        selected_probs = torch.where(
+            image_unknown_map,
+            selected_probs,
+            torch.finfo(selected_probs.dtype).max,
+        )
 
-    temperature = temperature * (1.0 - ratio)
-    mask_len = (seq_len * mask_ratio).floor().unsqueeze(0).to(logits.device)
-
-    if image_only:
+        temperature = temperature * (1.0 - ratio)
+        mask_len = (seq_len * mask_ratio).floor().unsqueeze(0).to(logits.device)
         action_unknown_num = unknown_map[:, image_len + 1:].sum(dim=-1, keepdim=True)
         image_mask_len = mask_len - action_unknown_num
-        image_unknown_num = unknown_map[:, :image_len].sum(dim=-1, keepdim=True)
+        image_unknown_num = image_unknown_map.sum(dim=-1, keepdim=True)
         image_mask_len = torch.clamp(image_mask_len, min=torch.zeros_like(image_mask_len), max=image_unknown_num)
-        image_masking = mask_by_random_topk(image_mask_len, selected_probs[:, :image_len], temperature, generator=generator)
+        image_masking = mask_by_random_topk(image_mask_len, selected_probs, temperature, generator=generator)
         boa_keep = torch.zeros(unknown_map[:, image_len:image_len + 1].shape, dtype=torch.bool, device=unknown_map.device)
         action_masking = torch.ones_like(unknown_map[:, image_len + 1:], dtype=torch.bool)
     else:
+        if use_kv_cache:
+            if kv_attention_mask is None:
+                kv_attention_mask = _cached_suffix_attention_mask(model, cached_prefix_input_ids, input_ids)
+            logits = forward(
+                model,
+                input_ids,
+                attention_mask=kv_attention_mask,
+                past_key_values=past_key_values,
+                use_cache=True,
+            )
+            logits = logits[:, :-1, :]
+        else:
+            logits = forward(model, input_ids, attention_mask=attention_mask)
+            logits = logits[:, -(seq_len + 1):-1, :]
+
+        if allowed_action_token_ids is not None:
+            _restrict_logits_to_allowed_ids_(logits[:, -70:, :], allowed_action_token_ids)
+        if allowed_image_token_ids is not None:
+            _restrict_logits_to_allowed_ids_(logits[:, :-70, :], allowed_image_token_ids)
+
+        sampled_ids, selected_probs = _sample_logits_in_chunks(logits, generator=generator)
+
+        unknown_map = input_ids_gen == mask_token_id
+        sampled_ids = torch.where(unknown_map, sampled_ids, input_ids_gen)
+
+        mask_ratio = noise_schedule(torch.tensor(ratio))
+        selected_probs = torch.where(unknown_map, selected_probs, torch.finfo(selected_probs.dtype).max)
+
+        temperature = temperature * (1.0 - ratio)
         image_mask_len = (image_len * mask_ratio).floor().unsqueeze(0).to(logits.device)
         action_phase_ratio = (phase2_step + 1) / phase2_total if phase2_total and phase2_total > 0 else 1.0
         action_mask_ratio = noise_schedule(torch.tensor(action_phase_ratio))

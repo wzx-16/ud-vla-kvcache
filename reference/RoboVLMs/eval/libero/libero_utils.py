@@ -7,10 +7,36 @@ import numpy as np
 # This requires to download LIBERO repo
 # sys.path.append("/data/user/wsong890/user68/project/UniVLA/reference/RoboVLMs/LIBERO")
 from pathlib import Path
+
+def configure_render_env_from_process_env():
+    explicit_render_device = os.environ.get("MUJOCO_EGL_DEVICE_ID") or os.environ.get("EGL_VISIBLE_DEVICES")
+    if explicit_render_device:
+        render_device = explicit_render_device.split(",")[0].strip()
+    else:
+        cuda_visible_devices = os.environ.get("CUDA_VISIBLE_DEVICES")
+        devices = [d.strip() for d in cuda_visible_devices.split(",") if d.strip()] if cuda_visible_devices else []
+        local_rank = int(os.environ.get("LOCAL_RANK", 0))
+        render_device = devices[local_rank] if local_rank < len(devices) else (devices[0] if devices else "")
+
+    if render_device:
+        os.environ.setdefault("EGL_VISIBLE_DEVICES", render_device)
+        os.environ.setdefault("MUJOCO_EGL_DEVICE_ID", render_device)
+
+configure_render_env_from_process_env()
+
 sys.path.append(str(Path(__file__).absolute().parents[2] / "LIBERO"))
 from libero.libero import get_libero_path
 from libero.libero.envs import OffScreenRenderEnv
 from moviepy.editor import ImageSequenceClip
+
+def get_render_gpu_device_id():
+    render_device = os.environ.get("MUJOCO_EGL_DEVICE_ID") or os.environ.get("EGL_VISIBLE_DEVICES")
+    if not render_device:
+        return -1
+    try:
+        return int(render_device.split(",")[0].strip())
+    except ValueError:
+        return -1
 
 def get_episode_length(task_suite_name="libero_object") -> int:
     if task_suite_name == "libero_spatial":
@@ -39,6 +65,7 @@ def get_libero_env(task, resolution=256):
         "bddl_file_name": task_bddl_file,
         "camera_heights": resolution,
         "camera_widths": resolution,
+        "render_gpu_device_id": get_render_gpu_device_id(),
     }
     env = OffScreenRenderEnv(**env_args)
     env.seed(
