@@ -1230,6 +1230,36 @@ def prepare_denoise_kv_cache(model, prefix_input_ids):
         'bridge_input_ids': bridge_input_ids,
     }
 
+def prepare_denoise_kv_cache_full(model, prefix_input_ids):
+    """Cache the FULL prefix (no held-out "bridge" token).
+
+    The observation image is a single bidirectional block under the model's
+    training-time mask (build_blockwise_attn_mask_v3), and that block spans the
+    entire prefix -- including its last token. Holding that token out of the
+    cache (as prepare_denoise_kv_cache does) means the cached observation K/V are
+    computed without attending to it, so they diverge from the non-KV-cache
+    baseline. Caching the full prefix keeps the block intact; the logit that
+    predicts the first generated token is read off the last prefix position
+    (prefix_next_logits), mirroring prepare_action_denoise_kv_cache.
+    """
+    if prefix_input_ids.shape[1] < 1:
+        return None
+    try:
+        prefix_attention_mask = _prefix_cache_attention_mask(model, prefix_input_ids)
+        outputs = model(
+            input_ids=prefix_input_ids,
+            attention_mask=prefix_attention_mask,
+            use_cache=True,
+        )
+    except Exception as exc:
+        print(f'[kv-cache] disabled for this step: {type(exc).__name__}: {exc}', flush=True)
+        return None
+    return {
+        'past_key_values': outputs['past_key_values'],
+        'cached_prefix_input_ids': prefix_input_ids,
+        'prefix_next_logits': outputs['logits'][:, -1:, :].detach(),
+    }
+
 def _trim_past_key_values(past_key_values, trim_tokens):
     if trim_tokens <= 0:
         return past_key_values
@@ -1739,6 +1769,7 @@ def denoise_2phase_decoupled_capped(
     past_key_values=None,
     cached_prefix_input_ids=None,
     kv_attention_mask=None,
+    prefix_next_logits=None,
 ):
     use_kv_cache = past_key_values is not None and cached_prefix_input_ids is not None
     image_len = seq_len - 70
@@ -1748,15 +1779,15 @@ def denoise_2phase_decoupled_capped(
         eoa_index = eoa_index_tuple[1][0]
         input_ids_gen[:, eoa_index + 1:] = mask_token_id
         if use_kv_cache:
-            input_ids[:, eoa_index + 2:] = mask_token_id
+            input_ids[:, eoa_index + 1:] = mask_token_id
         else:
             input_ids[:, -seq_len + eoa_index + 1:] = mask_token_id
 
     if image_only:
         if use_kv_cache:
-            # Phase 1 only needs logits for image tokens. Keep the bridge token and
-            # BOA boundary, but skip the action-mask tail entirely.
-            image_input_ids = input_ids[:, :image_len + 2]
+            # Full prefix is cached; the suffix is just the generated region.
+            # Keep the generated image tokens + BOA boundary, drop the action tail.
+            image_input_ids = input_ids[:, :image_len + 1]
             image_attention_mask = _cached_suffix_attention_mask(
                 model,
                 cached_prefix_input_ids,
@@ -1769,7 +1800,13 @@ def denoise_2phase_decoupled_capped(
                 past_key_values=past_key_values,
                 use_cache=True,
             )
-            logits = logits[:, :image_len, :]
+            # gen[0] logit comes from the last prefix position (prefix_next_logits);
+            # gen[1:] come from the suffix positions gen[0..image_len-2].
+            if prefix_next_logits is None:
+                prefix_logit = torch.zeros_like(logits[:, :1, :])
+            else:
+                prefix_logit = prefix_next_logits.to(device=logits.device, dtype=logits.dtype)
+            logits = torch.cat([prefix_logit, logits[:, :image_len - 1, :]], dim=1)
         else:
             image_input_ids = input_ids[:, :-(action_len - 1)]
             logits = forward(model, image_input_ids, attention_mask=attention_mask)
@@ -1817,7 +1854,13 @@ def denoise_2phase_decoupled_capped(
                 past_key_values=past_key_values,
                 use_cache=True,
             )
-            logits = logits[:, :-1, :]
+            # gen[0] logit comes from the last prefix position (prefix_next_logits);
+            # the rest come from the suffix positions.
+            if prefix_next_logits is None:
+                prefix_logit = torch.zeros_like(logits[:, :1, :])
+            else:
+                prefix_logit = prefix_next_logits.to(device=logits.device, dtype=logits.dtype)
+            logits = torch.cat([prefix_logit, logits[:, :seq_len - 1, :]], dim=1)
         else:
             logits = forward(model, input_ids, attention_mask=attention_mask)
             logits = logits[:, -(seq_len + 1):-1, :]
@@ -1856,10 +1899,10 @@ def denoise_2phase_decoupled_capped(
         scheduler.step(masking, unknown_map, input_ids_gen, image_len, mask_token_id)
 
     input_ids_gen = torch.where(masking, mask_token_id, sampled_ids)
-    if use_kv_cache:
-        input_ids[:, 1:] = input_ids_gen
-    else:
-        input_ids[:, -seq_len:] = input_ids_gen
+    # With the full-prefix cache the suffix (input_ids) is exactly the generated
+    # region, so the last seq_len tokens always correspond to input_ids_gen in
+    # both the KV-cache and non-KV-cache paths.
+    input_ids[:, -seq_len:] = input_ids_gen
     return input_ids, input_ids_gen, temperature, sampled_ids
 
 
@@ -2072,9 +2115,9 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled_capped(EmuVLAModel):
             new_action_len=70,
         ).to(self.device)
         prefix_input_ids = final_inputs['input_ids'].to(self.device)
-        kv_cache = prepare_denoise_kv_cache(self.model, prefix_input_ids) if self.use_kv_cache else None
+        kv_cache = prepare_denoise_kv_cache_full(self.model, prefix_input_ids) if self.use_kv_cache else None
         if kv_cache is not None:
-            input_ids = torch.cat([kv_cache['bridge_input_ids'], input_ids_gen], dim=1)
+            input_ids = input_ids_gen.clone().to(self.device)
             kv_attention_mask = _cached_suffix_attention_mask(
                 self.model,
                 kv_cache['cached_prefix_input_ids'],
@@ -2122,6 +2165,7 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled_capped(EmuVLAModel):
                     past_key_values=kv_cache['past_key_values'] if kv_cache is not None else None,
                     cached_prefix_input_ids=kv_cache['cached_prefix_input_ids'] if kv_cache is not None else None,
                     kv_attention_mask=kv_attention_mask,
+                    prefix_next_logits=kv_cache['prefix_next_logits'] if kv_cache is not None else None,
                 )
 
                 if self.use_vote_ensemble and not image_only:
