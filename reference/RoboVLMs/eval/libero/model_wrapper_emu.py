@@ -1729,6 +1729,26 @@ def _restrict_logits_to_allowed_ids_(logits, allowed_token_ids):
     logits.index_copy_(2, allowed_token_ids, allowed_logits)
     return logits
 
+def _prepend_prefix_logit_(logits, prefix_logit, out_len, chunk=64):
+    """In-place, bounded-memory equivalent of
+    ``torch.cat([prefix_logit, logits[:, :out_len - 1, :]], dim=1)``.
+
+    The per-step logits tensor is large (``[1, ~817, vocab]`` float32 ~= 576 MiB).
+    ``torch.cat`` allocates a second full-size copy, doubling the transient peak
+    and pushing a nearly-full 24 GiB GPU into OOM. This shifts the existing
+    tensor down by one row (dropping the last row) and writes ``prefix_logit``
+    into row 0, using at most ``chunk`` rows of scratch memory instead of a full
+    duplicate. Result is bit-identical to the cat.
+    """
+    prefix_logit = prefix_logit.to(device=logits.device, dtype=logits.dtype)
+    j = out_len
+    while j > 1:
+        lo = max(1, j - chunk)
+        logits[:, lo:j, :] = logits[:, lo - 1:j - 1, :].clone()
+        j = lo
+    logits[:, :1, :] = prefix_logit
+    return logits[:, :out_len, :]
+
 class DenoiseScheduler:
     def __init__(self, mode='baseline', image_len=747, action_len=70, image_cap_ratio=0.5):
         self.mode = mode
@@ -1806,7 +1826,8 @@ def denoise_2phase_decoupled_capped(
                 prefix_logit = torch.zeros_like(logits[:, :1, :])
             else:
                 prefix_logit = prefix_next_logits.to(device=logits.device, dtype=logits.dtype)
-            logits = torch.cat([prefix_logit, logits[:, :image_len - 1, :]], dim=1)
+            #logits = torch.cat([prefix_logit, logits[:, :image_len - 1, :]], dim=1)
+            logits = _prepend_prefix_logit_(logits, prefix_logit, image_len)
         else:
             image_input_ids = input_ids[:, :-(action_len - 1)]
             logits = forward(model, image_input_ids, attention_mask=attention_mask)
@@ -1860,7 +1881,8 @@ def denoise_2phase_decoupled_capped(
                 prefix_logit = torch.zeros_like(logits[:, :1, :])
             else:
                 prefix_logit = prefix_next_logits.to(device=logits.device, dtype=logits.dtype)
-            logits = torch.cat([prefix_logit, logits[:, :seq_len - 1, :]], dim=1)
+            #logits = torch.cat([prefix_logit, logits[:, :seq_len - 1, :]], dim=1)
+            logits = _prepend_prefix_logit_(logits, prefix_logit, seq_len)
         else:
             logits = forward(model, input_ids, attention_mask=attention_mask)
             logits = logits[:, -(seq_len + 1):-1, :]
