@@ -1672,7 +1672,10 @@ class Emu3ForCausalLM(Emu3PreTrainedModel):
             logits = torch.cat(logits, dim=-1)
         else:
             logits = self.lm_head(hidden_states)
-        logits = logits.float()
+        # Only upcast the full-vocab logits to fp32 when a training loss is
+        # requested; at inference this large transient tensor can OOM a 24 GB card.
+        if labels is not None:
+            logits = logits.float()
 
         loss = None
         if labels is not None:
@@ -1982,7 +1985,11 @@ class Emu3MoE(Emu3PreTrainedModel):
             logits = torch.cat(logits, dim=-1)
         else:
             logits = self.lm_head(hidden_states)
-        logits = logits.float()
+        # Only upcast the full-vocab logits to fp32 when a training loss is
+        # requested; at inference this large transient tensor (~0.6 GiB for the
+        # ~184k vocab) can OOM a 24 GB card during the joint denoise step.
+        if labels is not None:
+            logits = logits.float()
 
         loss = None
         if labels is not None:
