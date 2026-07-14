@@ -1801,6 +1801,7 @@ def denoise_2phase_decoupled_capped(
     cached_prefix_input_ids=None,
     kv_attention_mask=None,
     prefix_next_logits=None,
+    remove_action_tail=True,
 ):
     use_kv_cache = past_key_values is not None and cached_prefix_input_ids is not None
     image_len = seq_len - 70
@@ -1817,8 +1818,8 @@ def denoise_2phase_decoupled_capped(
     if image_only:
         if use_kv_cache:
             # Full prefix is cached; the suffix is just the generated region.
-            # Keep the generated image tokens + BOA boundary, drop the action tail.
-            image_input_ids = input_ids[:, :image_len + 1]
+            # Optionally keep only the generated image tokens + BOA boundary.
+            image_input_ids = input_ids[:, :image_len + 1] if remove_action_tail else input_ids
             image_attention_mask = _cached_suffix_attention_mask(
                 model,
                 cached_prefix_input_ids,
@@ -1840,9 +1841,14 @@ def denoise_2phase_decoupled_capped(
             logits = torch.cat([prefix_logit, logits[:, :image_len - 1, :]], dim=1)
             #logits = _prepend_prefix_logit_(logits, prefix_logit, image_len)
         else:
-            image_input_ids = input_ids[:, :-(action_len - 1)]
+            image_input_ids = input_ids[:, :-(action_len - 1)] if remove_action_tail else input_ids
             logits = forward(model, image_input_ids, attention_mask=attention_mask)
-            logits = logits[:, -(image_len + 2):-2, :]
+            if remove_action_tail:
+                logits = logits[:, -(image_len + 2):-2, :]
+            else:
+                # Align the full-sequence logits to the generated region, then
+                # retain only the image-token predictions for this phase.
+                logits = logits[:, -(seq_len + 1):-1, :][:, :image_len, :]
 
         if allowed_image_token_ids is not None:
             _restrict_logits_to_allowed_ids_(logits, allowed_image_token_ids)
@@ -2185,6 +2191,7 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled_capped(EmuVLAModel):
         self.image_cap_ratio = kwargs.get('image_cap_ratio', 0.5)
         self.debug_image = kwargs.get('debug_image', False)
         self.use_kv_cache = kwargs.get('use_kv_cache', True)
+        self.remove_action_tail = kwargs.get('remove_action_tail', True)
         # dLLM-Cache (arXiv:2506.06295) for the phase-2 joint image+action denoising.
         # Refresh steps (every `dllm_refresh_interval` phase-2 steps) run the normal
         # joint denoise while hooks capture per-layer gen-region K/V, attention and
@@ -2221,6 +2228,7 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled_capped(EmuVLAModel):
         print('self.image_cap_ratio:', self.image_cap_ratio)
         print('debug_image:', self.debug_image)
         print('use_kv_cache:', self.use_kv_cache)
+        print('remove_action_tail:', self.remove_action_tail)
         print('use_dllm_cache:', self.use_dllm_cache)
         print('dllm_refresh_interval:', self.dllm_refresh_interval)
         print('dllm_transfer_ratio:', self.dllm_transfer_ratio)
@@ -2487,6 +2495,7 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled_capped(EmuVLAModel):
                             cached_prefix_input_ids=kv_cache['cached_prefix_input_ids'] if kv_cache is not None else None,
                             kv_attention_mask=kv_attention_mask,
                             prefix_next_logits=kv_cache['prefix_next_logits'] if kv_cache is not None else None,
+                            remove_action_tail=self.remove_action_tail,
                         )
 
                     if dllm_refresh:

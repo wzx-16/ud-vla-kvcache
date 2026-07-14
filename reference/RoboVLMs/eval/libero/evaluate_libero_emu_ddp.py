@@ -387,6 +387,11 @@ def parser_args():
         help="k for ensemble_mode=topk (clamped to K)")
     parser.add_argument("--debug_image", default=False, type=bool, help="Save debug images (input and reconstructed output)")
     parser.add_argument("--disable_kv_cache", action="store_true", help="Disable KV cache and vision-tokenizer offload for baseline timing.")
+    parser.add_argument(
+        "--disable_action_tail_removal",
+        action="store_true",
+        help="Keep action-tail tokens in phase-1 image-only forward passes.",
+    )
     parser.add_argument("--num_trials_per_task", type=int, default=50, help="Number of LIBERO initial states to evaluate per task.")
     parser.add_argument("--num_steps_wait", type=int, default=10, help="Number of initial no-op simulator steps.")
     parser.add_argument("--max_tasks", type=int, default=None, help="Optional cap on the number of LIBERO tasks to evaluate.")
@@ -453,6 +458,7 @@ def main():
             ensemble_mode=args.ensemble_mode,
             ensemble_topk=args.ensemble_topk,
             use_kv_cache=not args.disable_kv_cache,
+            remove_action_tail=not args.disable_action_tail_removal,
             use_dllm_cache=args.use_dllm_cache,
             dllm_refresh_interval=args.dllm_refresh_interval,
             dllm_transfer_ratio=args.dllm_transfer_ratio,
@@ -509,6 +515,10 @@ def main():
         "speed_max": float(speed_max),
         "inference_time": [float(x) for x in model.inference_time],
     }
+    if hasattr(model, "remove_action_tail"):
+        speed_info["remove_action_tail"] = bool(model.remove_action_tail)
+    if hasattr(model, "use_dllm_cache"):
+        speed_info["use_dllm_cache"] = bool(model.use_dllm_cache)
     if hasattr(model, "kv_cache_hits"):
         speed_info.update({
             "use_kv_cache": bool(getattr(model, "use_kv_cache", False)),
