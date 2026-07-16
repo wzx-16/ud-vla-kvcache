@@ -1802,6 +1802,7 @@ def denoise_2phase_decoupled_capped(
     kv_attention_mask=None,
     prefix_next_logits=None,
     remove_action_tail=True,
+    action_noise_schedule=None,
 ):
     use_kv_cache = past_key_values is not None and cached_prefix_input_ids is not None
     image_len = seq_len - 70
@@ -1924,7 +1925,8 @@ def denoise_2phase_decoupled_capped(
         temperature = temperature * (1.0 - ratio)
         image_mask_len = (image_len * mask_ratio).floor().unsqueeze(0).to(logits.device)
         action_phase_ratio = (phase2_step + 1) / phase2_total if phase2_total and phase2_total > 0 else 1.0
-        action_mask_ratio = noise_schedule(torch.tensor(action_phase_ratio))
+        action_schedule = action_noise_schedule if action_noise_schedule is not None else noise_schedule
+        action_mask_ratio = action_schedule(torch.tensor(action_phase_ratio))
         action_mask_len = (action_len * action_mask_ratio).floor().unsqueeze(0).to(logits.device)
 
         img_unknown = unknown_map[:, :image_len].sum(dim=-1, keepdim=True)
@@ -2036,6 +2038,7 @@ def denoise_2phase_dllm_cached(
     kv_attention_mask=None,
     prefix_next_logits=None,
     transfer_ratio=0.25,
+    action_noise_schedule=None,
 ):
     """dLLM-Cache cached step for the phase-2 joint denoise.
 
@@ -2146,7 +2149,8 @@ def denoise_2phase_dllm_cached(
     temperature = temperature * (1.0 - ratio)
     image_mask_len = (image_len * mask_ratio).floor().unsqueeze(0).to(logits.device)
     action_phase_ratio = (phase2_step + 1) / phase2_total if phase2_total and phase2_total > 0 else 1.0
-    action_mask_ratio = noise_schedule(torch.tensor(action_phase_ratio))
+    action_schedule = action_noise_schedule if action_noise_schedule is not None else noise_schedule
+    action_mask_ratio = action_schedule(torch.tensor(action_phase_ratio))
     action_mask_len = (action_len * action_mask_ratio).floor().unsqueeze(0).to(logits.device)
 
     img_unknown = unknown_map[:, :image_len].sum(dim=-1, keepdim=True)
@@ -2189,6 +2193,17 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled_capped(EmuVLAModel):
         self.wrist_img_size = kwargs.get('wrist_img_size', (80, 80))
         self.image_steps_phase1 = kwargs.get('image_steps_phase1', 32)
         self.image_cap_ratio = kwargs.get('image_cap_ratio', 0.5)
+        # Mask schedule for the phase-2 ACTION region only (image keeps cosine).
+        # FAST tokens are DCT coefficients ordered low->high frequency, so a
+        # front-loaded reveal (e.g. pow0.75 / pow0.5: many commits early, few
+        # late) matches their energy compaction better than cosine, which
+        # back-loads ~70% of the reveals into the last half of phase-2 steps.
+        self.action_noise_schedule = kwargs.get('action_noise_schedule', 'cosine')
+        if self.action_noise_schedule == 'custom' and self.steps - self.image_steps_phase1 != 40:
+            raise ValueError(
+                "action_noise_schedule='custom' requires exactly 40 phase-2 steps "
+                "(steps - image_steps_phase1 == 40)"
+            )
         self.debug_image = kwargs.get('debug_image', False)
         self.use_kv_cache = kwargs.get('use_kv_cache', True)
         self.remove_action_tail = kwargs.get('remove_action_tail', True)
@@ -2226,6 +2241,7 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled_capped(EmuVLAModel):
         print('self.steps:', self.steps)
         print('self.image_steps_phase1:', self.image_steps_phase1)
         print('self.image_cap_ratio:', self.image_cap_ratio)
+        print('action_noise_schedule:', self.action_noise_schedule)
         print('debug_image:', self.debug_image)
         print('use_kv_cache:', self.use_kv_cache)
         print('remove_action_tail:', self.remove_action_tail)
@@ -2389,6 +2405,7 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled_capped(EmuVLAModel):
         allowed_action_token_ids = list(range(last_token_id - self.action_tokenizer.vocab_size, last_token_id + 1)) + [self.eoa_token_id]
         allowed_image_token_ids = list(range(151854, 184622)) + [self.img_token_id, self.eof_token_id] + [16, 9, 15, 17, 20]
         mask_schedule = get_mask_chedule('cosine')
+        action_mask_schedule = get_mask_chedule(self.action_noise_schedule)
         temperature = 1
         seq_len = 747 + 70
         mask_token_id = 151848
@@ -2469,6 +2486,7 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled_capped(EmuVLAModel):
                         kv_attention_mask=kv_attention_mask,
                         prefix_next_logits=kv_cache['prefix_next_logits'],
                         transfer_ratio=self.dllm_transfer_ratio,
+                        action_noise_schedule=action_mask_schedule,
                     )
                     self.dllm_cache_skips += 1
                 else:
@@ -2496,6 +2514,7 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled_capped(EmuVLAModel):
                             kv_attention_mask=kv_attention_mask,
                             prefix_next_logits=kv_cache['prefix_next_logits'] if kv_cache is not None else None,
                             remove_action_tail=self.remove_action_tail,
+                            action_noise_schedule=action_mask_schedule,
                         )
 
                     if dllm_refresh:

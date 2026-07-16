@@ -52,6 +52,23 @@ def pow(t, method):
     mask_ratio = mask_ratio.clamp(min=1e-6, max=1.0)
     return mask_ratio
 
+def custom_schedule(t):
+    """Mask 2 tokens per step for 30 steps, then 1 for 10 steps.
+
+    This schedule is defined for the 40-step action phase used by the
+    72-total-step / 32-image-step configuration. It returns the fraction of
+    the 70-token logical action span that should remain masked.
+    """
+    phase2_step = torch.round(torch.as_tensor(t) * 40).clamp(min=0, max=40)
+    remaining_tokens = torch.where(
+        phase2_step <= 30,
+        70 - 2 * phase2_step,
+        40 - phase2_step,
+    ).clamp(min=0, max=70)
+
+    # The caller floors 70 * mask_ratio. Keep exact integer targets from
+    # falling one token short because of float32 division roundoff.
+    return (remaining_tokens / 70 + 1e-6).clamp(max=1.0)
 
 def sigmoid_schedule(t, start=-3, end=3, tau=1.0, clip_min=1e-6):
     for item in [t, start, end, tau]:
@@ -72,6 +89,8 @@ def get_mask_chedule(method, **schedule_kwargs):
         return linear_schedule
     elif "pow" in method:
         return partial(pow, method=method)
+    elif method == "custom":
+        return custom_schedule
     elif method == "sigmoid":
         return partial(sigmoid_schedule, **schedule_kwargs)
     else:

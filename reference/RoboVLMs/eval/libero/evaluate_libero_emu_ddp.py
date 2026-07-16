@@ -377,6 +377,10 @@ def parser_args():
     parser.add_argument("--dis_i2a_2phase_decoupled_capped", action="store_true")
     parser.add_argument("--image_steps_phase1", default=32, type=int, help="Phase 1 steps (image denoising only)")
     parser.add_argument("--image_cap_ratio", default=0.5, type=float, help="max ratio of image tokens to reveal")
+    parser.add_argument("--action_noise_schedule", default="cosine", type=str,
+            help="Mask schedule for the phase-2 action region: cosine|linear|pow{K}|sigmoid|custom. "
+                 "custom uses 2 tokens/step for the first 30 of 40 phase-2 steps, then 1 token/step. "
+                 "pow with K<1 (e.g. pow0.5, pow0.75) front-loads reveals to match FAST's low->high frequency token order.")
     parser.add_argument("--use_dllm_cache", action="store_true", help="Enable dLLM-Cache in the phase-2 joint denoise (freeze image, denoise action every step).")
     parser.add_argument("--dllm_refresh_interval", default=4, type=int, help="Refresh the frozen image KV snapshot every N phase-2 steps (dLLM prompt interval).")
     parser.add_argument("--dllm_transfer_ratio", default=0.25, type=float, help="V-verify adaptive partial update: fraction of image rows refreshed on cached steps (dLLM transfer ratio).")
@@ -453,6 +457,7 @@ def main():
             steps=args.steps,
             image_steps_phase1=args.image_steps_phase1,
             image_cap_ratio=args.image_cap_ratio,
+            action_noise_schedule=args.action_noise_schedule,
             debug_image=args.debug_image,
             use_vote_ensemble=args.use_vote_ensemble,
             ensemble_mode=args.ensemble_mode,
