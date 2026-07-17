@@ -258,6 +258,8 @@ def evaluate(
                 if getattr(model, "use_dllm_cache", False):
                     kv_msg += (
                         f"; dllm_cache refreshes/skips={model.dllm_cache_refreshes}/{model.dllm_cache_skips}"
+                        f"; phase1={model.dllm_cache_phase1_refreshes}/{model.dllm_cache_phase1_skips}"
+                        f"; phase2={model.dllm_cache_phase2_refreshes}/{model.dllm_cache_phase2_skips}"
                         f" (interval={model.dllm_refresh_interval}, transfer_ratio={getattr(model, 'dllm_transfer_ratio', 0)})"
                     )
                 logger.info(kv_msg)
@@ -381,8 +383,22 @@ def parser_args():
             help="Mask schedule for the phase-2 action region: cosine|linear|pow{K}|sigmoid|custom. "
                  "custom uses 2 tokens/step for the first 30 of 40 phase-2 steps, then 1 token/step. "
                  "pow with K<1 (e.g. pow0.5, pow0.75) front-loads reveals to match FAST's low->high frequency token order.")
-    parser.add_argument("--use_dllm_cache", action="store_true", help="Enable dLLM-Cache in the phase-2 joint denoise (freeze image, denoise action every step).")
-    parser.add_argument("--dllm_refresh_interval", default=4, type=int, help="Refresh the frozen image KV snapshot every N phase-2 steps (dLLM prompt interval).")
+    parser.add_argument(
+        "--use_dllm_cache",
+        action="store_true",
+        help="Deprecated compatibility alias for --use_dllm_cache_phase2.",
+    )
+    parser.add_argument(
+        "--use_dllm_cache_phase1",
+        action="store_true",
+        help="Enable dLLM feature caching during phase-1 image-only denoising.",
+    )
+    parser.add_argument(
+        "--use_dllm_cache_phase2",
+        action="store_true",
+        help="Enable dLLM feature caching during phase-2 joint denoising.",
+    )
+    parser.add_argument("--dllm_refresh_interval", default=4, type=int, help="Run a full refresh every N local iterations in each cached phase.")
     parser.add_argument("--dllm_transfer_ratio", default=0.25, type=float, help="V-verify adaptive partial update: fraction of image rows refreshed on cached steps (dLLM transfer ratio).")
     parser.add_argument("--ensemble_mode", default="lasthalf_maxgap",
             choices=["topk", "lasthalf_maxgap", "topk_dtw", "lasthalf_maxgap_dtw"],
@@ -400,6 +416,38 @@ def parser_args():
     parser.add_argument("--num_steps_wait", type=int, default=10, help="Number of initial no-op simulator steps.")
     parser.add_argument("--max_tasks", type=int, default=None, help="Optional cap on the number of LIBERO tasks to evaluate.")
     args = parser.parse_args()
+    dllm_phase1_requested = args.use_dllm_cache_phase1
+    dllm_phase2_requested = args.use_dllm_cache_phase2 or args.use_dllm_cache
+    dllm_requested = dllm_phase1_requested or dllm_phase2_requested
+    if args.dllm_refresh_interval < 1:
+        parser.error("--dllm_refresh_interval must be at least 1")
+    if not 0.0 <= args.dllm_transfer_ratio <= 1.0:
+        parser.error("--dllm_transfer_ratio must be in [0, 1]")
+    if dllm_requested and not args.dis_i2a_2phase_decoupled_capped:
+        parser.error(
+            "dLLM cache flags require --dis_i2a_2phase_decoupled_capped"
+        )
+    if dllm_phase1_requested and not 0 < args.image_steps_phase1 <= args.steps:
+        parser.error(
+            "--use_dllm_cache_phase1 requires "
+            "0 < --image_steps_phase1 <= --steps"
+        )
+    if dllm_phase2_requested and not 0 <= args.image_steps_phase1 < args.steps:
+        parser.error(
+            "--use_dllm_cache_phase2 requires "
+            "0 <= --image_steps_phase1 < --steps"
+        )
+    if args.use_dllm_cache:
+        print(
+            "[dllm-cache] --use_dllm_cache is a compatibility alias for "
+            "--use_dllm_cache_phase2",
+            flush=True,
+        )
+    if dllm_requested and args.disable_kv_cache:
+        print(
+            "[dllm-cache] prefix KV cache is disabled; using the normal uncached path",
+            flush=True,
+        )
     return args
 
 
@@ -465,6 +513,8 @@ def main():
             use_kv_cache=not args.disable_kv_cache,
             remove_action_tail=not args.disable_action_tail_removal,
             use_dllm_cache=args.use_dllm_cache,
+            use_dllm_cache_phase1=args.use_dllm_cache_phase1,
+            use_dllm_cache_phase2=args.use_dllm_cache_phase2,
             dllm_refresh_interval=args.dllm_refresh_interval,
             dllm_transfer_ratio=args.dllm_transfer_ratio,
         )
@@ -523,7 +573,19 @@ def main():
     if hasattr(model, "remove_action_tail"):
         speed_info["remove_action_tail"] = bool(model.remove_action_tail)
     if hasattr(model, "use_dllm_cache"):
-        speed_info["use_dllm_cache"] = bool(model.use_dllm_cache)
+        speed_info.update({
+            "use_dllm_cache": bool(model.use_dllm_cache),
+            "use_dllm_cache_phase1": bool(model.use_dllm_cache_phase1),
+            "use_dllm_cache_phase2": bool(model.use_dllm_cache_phase2),
+            "dllm_refresh_interval": int(model.dllm_refresh_interval),
+            "dllm_transfer_ratio": float(model.dllm_transfer_ratio),
+            "dllm_cache_refreshes": int(model.dllm_cache_refreshes),
+            "dllm_cache_skips": int(model.dllm_cache_skips),
+            "dllm_cache_phase1_refreshes": int(model.dllm_cache_phase1_refreshes),
+            "dllm_cache_phase1_skips": int(model.dllm_cache_phase1_skips),
+            "dllm_cache_phase2_refreshes": int(model.dllm_cache_phase2_refreshes),
+            "dllm_cache_phase2_skips": int(model.dllm_cache_phase2_skips),
+        })
     if hasattr(model, "kv_cache_hits"):
         speed_info.update({
             "use_kv_cache": bool(getattr(model, "use_kv_cache", False)),

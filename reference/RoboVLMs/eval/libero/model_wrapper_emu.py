@@ -1951,9 +1951,8 @@ def denoise_2phase_decoupled_capped(
     return input_ids, input_ids_gen, temperature, sampled_ids
 
 
-class DllmPhase2FeatureCache:
-    """Per-layer feature cache for dLLM-Cache (arXiv:2506.06295) on the phase-2
-    joint denoise.
+class DllmFeatureCache:
+    """Per-layer dLLM feature cache for either two-phase denoise stage.
 
     Refresh steps run the normal joint forward while hooks capture, for every
     decoder layer, the generated-region K (stored post-RoPE), V, attention output
@@ -1978,7 +1977,7 @@ class DllmPhase2FeatureCache:
         self.ready = False
 
     def capture_refresh(self, run_forward):
-        """Run `run_forward()` (one joint denoise step) with capture hooks."""
+        """Run one full denoise step while capturing generated-region features."""
         self.ready = False
 
         def save(store, idx):
@@ -2008,6 +2007,12 @@ class DllmPhase2FeatureCache:
         pos_ids = None
         for idx in range(self.num_layers):
             raw = self._raw_k[idx]
+            if raw is None or raw.shape[1] != self.gen_len:
+                captured_len = None if raw is None else raw.shape[1]
+                raise RuntimeError(
+                    'dLLM refresh captured an unexpected suffix length: '
+                    f'expected {self.gen_len}, got {captured_len}'
+                )
             bsz = raw.shape[0]
             k = raw.view(bsz, self.gen_len, n_kv, head_dim).transpose(1, 2)
             cos, sin = self.layers[idx].self_attn.rotary_emb(k, seq_len=total_len)
@@ -2039,22 +2044,29 @@ def denoise_2phase_dllm_cached(
     prefix_next_logits=None,
     transfer_ratio=0.25,
     action_noise_schedule=None,
+    image_only=False,
 ):
-    """dLLM-Cache cached step for the phase-2 joint denoise.
+    """Run one approximate dLLM-cached two-phase denoise iteration.
 
-    The full residual stream is recomputed from the current token ids, but per
-    decoder layer only the action rows plus the `transfer_ratio` fraction of
-    image rows whose Value vectors drifted the most (V-verify: lowest cosine
-    similarity between the fresh V and the cached V) get fresh Q/K, attention
-    and MLP; all other rows reuse the cached per-layer outputs. The V cache is
-    fully refreshed every step since it is computed for the verify anyway.
-    Sampling/remasking below mirrors the joint branch of
-    denoise_2phase_decoupled_capped exactly.
+    In phase 1, V-verify selects image rows only and the action tail stays
+    masked. In phase 2, every action row plus the selected image rows gets
+    fresh Q/K, attention, and MLP outputs. Other rows reuse cached features.
     """
     base = model.model
     image_len = seq_len - 70
     action_len = 70
     device = input_ids.device
+
+    if input_ids.shape[0] != 1:
+        raise ValueError('dLLM V-verify currently supports batch size 1 only')
+    if input_ids.shape[1] != seq_len or feature_cache.gen_len != seq_len:
+        raise ValueError(
+            'dLLM cache requires a full generated suffix of length '
+            f'{seq_len}; got input={input_ids.shape[1]}, '
+            f'cache={feature_cache.gen_len}'
+        )
+    if kv_attention_mask is None:
+        raise ValueError('dLLM cached steps require a suffix attention mask')
 
     eoa_index_tuple = torch.where(input_ids_gen == 151845)
     if len(eoa_index_tuple[1]) > 0:
@@ -2066,7 +2078,10 @@ def denoise_2phase_dllm_cached(
     gen_len = feature_cache.gen_len
     prefix_len = feature_cache.prefix_len
     total_len = prefix_len + gen_len
-    action_rows = torch.arange(image_len, gen_len, device=device)
+    if image_only:
+        action_rows = torch.empty(0, dtype=torch.long, device=device)
+    else:
+        action_rows = torch.arange(image_len, gen_len, device=device)
     num_replace = min(image_len, max(0, int(image_len * transfer_ratio)))
 
     x = base.embed_tokens(input_ids)
@@ -2092,6 +2107,12 @@ def denoise_2phase_dllm_cached(
         else:
             rows = action_rows
         feature_cache.v[idx] = v_new
+
+        if rows.numel() == 0:
+            x = residual + feature_cache.attn[idx]
+            residual = x
+            x = residual + feature_cache.mlp[idx]
+            continue
 
         x_sel = x_ln.index_select(1, rows)
         q = attn.q_proj(x_sel).view(bsz, rows.numel(), n_heads, head_dim).transpose(1, 2)
@@ -2132,36 +2153,128 @@ def denoise_2phase_dllm_cached(
         prefix_logit = prefix_next_logits.to(device=logits.device, dtype=logits.dtype)
     logits = torch.cat([prefix_logit, logits[:, :seq_len - 1, :]], dim=1)
 
-    if allowed_action_token_ids is not None:
+    if not image_only and allowed_action_token_ids is not None:
         _restrict_logits_to_allowed_ids_(logits[:, -70:, :], allowed_action_token_ids)
     if allowed_image_token_ids is not None:
-        _restrict_logits_to_allowed_ids_(logits[:, :-70, :], allowed_image_token_ids)
-
-    sampled_ids, probs = _sample_logits_reference(logits, generator=generator)
+        _restrict_logits_to_allowed_ids_(
+            logits[:, :image_len, :],
+            allowed_image_token_ids,
+        )
 
     unknown_map = input_ids_gen == mask_token_id
-    sampled_ids = torch.where(unknown_map, sampled_ids, input_ids_gen)
-
     mask_ratio = noise_schedule(torch.tensor(ratio))
-    selected_probs = torch.gather(probs, -1, sampled_ids.long()[..., None]).squeeze(-1)
-    selected_probs = torch.where(unknown_map, selected_probs, torch.finfo(selected_probs.dtype).max)
-
     temperature = temperature * (1.0 - ratio)
-    image_mask_len = (image_len * mask_ratio).floor().unsqueeze(0).to(logits.device)
-    action_phase_ratio = (phase2_step + 1) / phase2_total if phase2_total and phase2_total > 0 else 1.0
-    action_schedule = action_noise_schedule if action_noise_schedule is not None else noise_schedule
-    action_mask_ratio = action_schedule(torch.tensor(action_phase_ratio))
-    action_mask_len = (action_len * action_mask_ratio).floor().unsqueeze(0).to(logits.device)
 
-    img_unknown = unknown_map[:, :image_len].sum(dim=-1, keepdim=True)
-    act_unknown = unknown_map[:, image_len + 1:].sum(dim=-1, keepdim=True)
-    image_mask_len = torch.clamp(image_mask_len, min=torch.zeros_like(image_mask_len), max=img_unknown)
-    action_mask_len = torch.clamp(action_mask_len, min=torch.zeros_like(action_mask_len), max=act_unknown)
+    if image_only:
+        sampled_image_ids, probs = _sample_logits_reference(
+            logits[:, :image_len, :],
+            generator=generator,
+        )
+        image_unknown_map = unknown_map[:, :image_len]
+        sampled_image_ids = torch.where(
+            image_unknown_map,
+            sampled_image_ids,
+            input_ids_gen[:, :image_len],
+        )
+        sampled_ids = input_ids_gen.clone()
+        sampled_ids[:, :image_len] = sampled_image_ids
+        sampled_ids[:, image_len + 1:] = mask_token_id
+        selected_probs = torch.gather(
+            probs,
+            -1,
+            sampled_image_ids.long()[..., None],
+        ).squeeze(-1)
+        selected_probs = torch.where(
+            image_unknown_map,
+            selected_probs,
+            torch.finfo(selected_probs.dtype).max,
+        )
 
-    image_masking = mask_by_random_topk(image_mask_len, selected_probs[:, :image_len], temperature, generator=generator)
-    boa_keep = torch.zeros(unknown_map[:, image_len:image_len + 1].shape, dtype=torch.bool, device=unknown_map.device)
-    action_mask_len = torch.clamp(action_mask_len, max=68)
-    action_masking = mask_by_random_topk(action_mask_len, selected_probs[:, image_len + 1:], temperature, generator=generator)
+        mask_len = (seq_len * mask_ratio).floor().unsqueeze(0).to(logits.device)
+        action_unknown = unknown_map[:, image_len + 1:].sum(dim=-1, keepdim=True)
+        image_mask_len = mask_len - action_unknown
+        image_unknown = image_unknown_map.sum(dim=-1, keepdim=True)
+        image_mask_len = torch.clamp(
+            image_mask_len,
+            min=torch.zeros_like(image_mask_len),
+            max=image_unknown,
+        )
+        image_masking = mask_by_random_topk(
+            image_mask_len,
+            selected_probs,
+            temperature,
+            generator=generator,
+        )
+        boa_keep = torch.zeros(
+            unknown_map[:, image_len:image_len + 1].shape,
+            dtype=torch.bool,
+            device=unknown_map.device,
+        )
+        action_masking = torch.ones_like(
+            unknown_map[:, image_len + 1:],
+            dtype=torch.bool,
+        )
+    else:
+        sampled_ids, probs = _sample_logits_reference(
+            logits,
+            generator=generator,
+        )
+        sampled_ids = torch.where(unknown_map, sampled_ids, input_ids_gen)
+        selected_probs = torch.gather(
+            probs,
+            -1,
+            sampled_ids.long()[..., None],
+        ).squeeze(-1)
+        selected_probs = torch.where(
+            unknown_map,
+            selected_probs,
+            torch.finfo(selected_probs.dtype).max,
+        )
+
+        image_mask_len = (image_len * mask_ratio).floor().unsqueeze(0).to(logits.device)
+        if phase2_total and phase2_total > 0:
+            action_phase_ratio = (phase2_step + 1) / phase2_total
+        else:
+            action_phase_ratio = 1.0
+        action_schedule = (
+            action_noise_schedule
+            if action_noise_schedule is not None
+            else noise_schedule
+        )
+        action_mask_ratio = action_schedule(torch.tensor(action_phase_ratio))
+        action_mask_len = (action_len * action_mask_ratio).floor().unsqueeze(0).to(logits.device)
+
+        image_unknown = unknown_map[:, :image_len].sum(dim=-1, keepdim=True)
+        action_unknown = unknown_map[:, image_len + 1:].sum(dim=-1, keepdim=True)
+        image_mask_len = torch.clamp(
+            image_mask_len,
+            min=torch.zeros_like(image_mask_len),
+            max=image_unknown,
+        )
+        action_mask_len = torch.clamp(
+            action_mask_len,
+            min=torch.zeros_like(action_mask_len),
+            max=action_unknown,
+        )
+
+        image_masking = mask_by_random_topk(
+            image_mask_len,
+            selected_probs[:, :image_len],
+            temperature,
+            generator=generator,
+        )
+        boa_keep = torch.zeros(
+            unknown_map[:, image_len:image_len + 1].shape,
+            dtype=torch.bool,
+            device=unknown_map.device,
+        )
+        action_mask_len = torch.clamp(action_mask_len, max=68)
+        action_masking = mask_by_random_topk(
+            action_mask_len,
+            selected_probs[:, image_len + 1:],
+            temperature,
+            generator=generator,
+        )
 
     masking = torch.cat([image_masking, boa_keep, action_masking], dim=1)
     if scheduler is not None:
@@ -2207,18 +2320,46 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled_capped(EmuVLAModel):
         self.debug_image = kwargs.get('debug_image', False)
         self.use_kv_cache = kwargs.get('use_kv_cache', True)
         self.remove_action_tail = kwargs.get('remove_action_tail', True)
-        # dLLM-Cache (arXiv:2506.06295) for the phase-2 joint image+action denoising.
-        # Refresh steps (every `dllm_refresh_interval` phase-2 steps) run the normal
-        # joint denoise while hooks capture per-layer gen-region K/V, attention and
-        # MLP outputs. Cached steps recompute only the action rows plus the
-        # `dllm_transfer_ratio` fraction of image rows whose Value vectors drifted
-        # the most (lowest cosine similarity to the cached V -- the paper's
-        # "V-verify" adaptive partial update); all other rows reuse cached features.
-        self.use_dllm_cache = kwargs.get('use_dllm_cache', False)
+        # dLLM-Cache (arXiv:2506.06295) can be enabled independently in
+        # phase 1 (image-only) and phase 2 (joint image/action). Keep the
+        # original flag as a phase-2 compatibility alias.
+        legacy_dllm_cache = bool(kwargs.get('use_dllm_cache', False))
+        self.use_dllm_cache_phase1 = bool(
+            kwargs.get('use_dllm_cache_phase1', False)
+        )
+        self.use_dllm_cache_phase2 = (
+            bool(kwargs.get('use_dllm_cache_phase2', False))
+            or legacy_dllm_cache
+        )
+        self.use_dllm_cache = (
+            self.use_dllm_cache_phase1 or self.use_dllm_cache_phase2
+        )
         self.dllm_refresh_interval = max(1, int(kwargs.get('dllm_refresh_interval', 4)))
         self.dllm_transfer_ratio = float(kwargs.get('dllm_transfer_ratio', 0.25))
+        if not 0.0 <= self.dllm_transfer_ratio <= 1.0:
+            raise ValueError('dllm_transfer_ratio must be in [0, 1]')
+        if self.use_dllm_cache and not 0 <= self.image_steps_phase1 <= self.steps:
+            raise ValueError(
+                'dLLM cache requires 0 <= image_steps_phase1 <= steps'
+            )
+        if self.use_dllm_cache_phase1 and self.image_steps_phase1 == 0:
+            raise ValueError(
+                'phase-1 dLLM cache requires image_steps_phase1 > 0'
+            )
+        if self.use_dllm_cache_phase2 and self.image_steps_phase1 == self.steps:
+            raise ValueError(
+                'phase-2 dLLM cache requires image_steps_phase1 < steps'
+            )
+        if self.use_dllm_cache and not self.use_kv_cache:
+            print('[dllm-cache] disabled because the prefix KV cache is disabled')
+        if self.use_dllm_cache_phase1 and self.remove_action_tail and self.use_kv_cache:
+            print('[dllm-cache] phase-1 refreshes retain the full action tail')
         self.dllm_cache_refreshes = 0
         self.dllm_cache_skips = 0
+        self.dllm_cache_phase1_refreshes = 0
+        self.dllm_cache_phase1_skips = 0
+        self.dllm_cache_phase2_refreshes = 0
+        self.dllm_cache_phase2_skips = 0
         self.use_vote_ensemble = kwargs.get('use_vote_ensemble', use_vote_ensemble)
         self.ensemble_mode = kwargs.get('ensemble_mode', 'lasthalf_maxgap')
         self.ensemble_topk = kwargs.get('ensemble_topk', 5)
@@ -2246,6 +2387,8 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled_capped(EmuVLAModel):
         print('use_kv_cache:', self.use_kv_cache)
         print('remove_action_tail:', self.remove_action_tail)
         print('use_dllm_cache:', self.use_dllm_cache)
+        print('use_dllm_cache_phase1:', self.use_dllm_cache_phase1)
+        print('use_dllm_cache_phase2:', self.use_dllm_cache_phase2)
         print('dllm_refresh_interval:', self.dllm_refresh_interval)
         print('dllm_transfer_ratio:', self.dllm_transfer_ratio)
         print('use_vote_ensemble:', self.use_vote_ensemble)
@@ -2438,9 +2581,9 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled_capped(EmuVLAModel):
         phase2_total = self.steps - self.image_steps_phase1
         phase2_raw_chunks = []
 
-        # dLLM-Cache phase-2 state: per-layer feature cache with V-verify
-        # adaptive partial updates on cached steps.
-        dllm_active = self.use_dllm_cache and kv_cache is not None
+        # Each phase has an independent enable flag and refresh cadence.
+        dllm_active_phase1 = self.use_dllm_cache_phase1 and kv_cache is not None
+        dllm_active_phase2 = self.use_dllm_cache_phase2 and kv_cache is not None
         dllm_feature_cache = None
 
         with torch.no_grad():
@@ -2452,14 +2595,19 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled_capped(EmuVLAModel):
                 image_only = step < self.image_steps_phase1
                 phase2_step = step - self.image_steps_phase1 if not image_only else None
 
+                if not image_only and phase2_step == 0:
+                    # Never carry phase-1 features into the joint phase.
+                    dllm_feature_cache = None
+                dllm_active = (
+                    dllm_active_phase1 if image_only else dllm_active_phase2
+                )
+                dllm_phase_step = step if image_only else phase2_step
                 dllm_refresh = (
                     dllm_active
-                    and not image_only
-                    and phase2_step % self.dllm_refresh_interval == 0
+                    and dllm_phase_step % self.dllm_refresh_interval == 0
                 )
                 dllm_cached_step = (
                     dllm_active
-                    and not image_only
                     and not dllm_refresh
                     and dllm_feature_cache is not None
                     and dllm_feature_cache.ready
@@ -2487,8 +2635,13 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled_capped(EmuVLAModel):
                         prefix_next_logits=kv_cache['prefix_next_logits'],
                         transfer_ratio=self.dllm_transfer_ratio,
                         action_noise_schedule=action_mask_schedule,
+                        image_only=image_only,
                     )
                     self.dllm_cache_skips += 1
+                    if image_only:
+                        self.dllm_cache_phase1_skips += 1
+                    else:
+                        self.dllm_cache_phase2_skips += 1
                 else:
                     def _joint_step():
                         return denoise_2phase_decoupled_capped(
@@ -2513,14 +2666,20 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled_capped(EmuVLAModel):
                             cached_prefix_input_ids=kv_cache['cached_prefix_input_ids'] if kv_cache is not None else None,
                             kv_attention_mask=kv_attention_mask,
                             prefix_next_logits=kv_cache['prefix_next_logits'] if kv_cache is not None else None,
-                            remove_action_tail=self.remove_action_tail,
+                            # Feature capture must cover the full suffix in
+                            # phase 1, even when the normal path removes the
+                            # still-masked action tail for efficiency.
+                            remove_action_tail=(
+                                self.remove_action_tail
+                                and not (image_only and dllm_active)
+                            ),
                             action_noise_schedule=action_mask_schedule,
                         )
 
                     if dllm_refresh:
                         # ---- dLLM-Cache refresh step: joint denoise + feature capture ----
                         if dllm_feature_cache is None:
-                            dllm_feature_cache = DllmPhase2FeatureCache(
+                            dllm_feature_cache = DllmFeatureCache(
                                 self.model,
                                 kv_cache['past_key_values'],
                                 kv_cache['cached_prefix_input_ids'].shape[1],
@@ -2528,6 +2687,10 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled_capped(EmuVLAModel):
                             )
                         input_ids, input_ids_gen, temperature, sampled_ids = dllm_feature_cache.capture_refresh(_joint_step)
                         self.dllm_cache_refreshes += 1
+                        if image_only:
+                            self.dllm_cache_phase1_refreshes += 1
+                        else:
+                            self.dllm_cache_phase2_refreshes += 1
                     else:
                         input_ids, input_ids_gen, temperature, sampled_ids = _joint_step()
 
