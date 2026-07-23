@@ -319,7 +319,7 @@ class EmuVLAInference(CustomModel):
         # print("final_inputs:", final_inputs["input_ids"])
         if self.use_fast: 
             last_token_id = self.tokenizer.pad_token_id - 1
-            allowed_token_ids = list(range(last_token_id - self.action_tokenizer.vocab_size, last_token_id + 1)) + [self.eoa_token_id]
+            allowed_token_ids = list(range(last_token_id - self.action_tokenizer.vocab_size + 1, last_token_id + 1)) + [self.eoa_token_id]
             action_id_processor = ActionIDConstraintLogitsProcessor(allowed_token_ids)
 
             if self.use_cot:
@@ -647,7 +647,7 @@ class EmuVLAInference_dis(EmuVLAInference):
         if self.use_fast: 
             last_token_id = self.tokenizer.pad_token_id - 1#150618->151642
             # allowed_token_ids = list(range(last_token_id - self.action_tokenizer.vocab_size, last_token_id + 1)) + [self.eoa_token_id]
-            allowed_action_token_ids=list(range(last_token_id - self.action_tokenizer.vocab_size, last_token_id + 1)) + [self.eoa_token_id]
+            allowed_action_token_ids=list(range(last_token_id - self.action_tokenizer.vocab_size + 1, last_token_id + 1)) + [self.eoa_token_id]
             # allowed_image_token_ids = list(range(self.tokenizer.pad_token_id+1 , self.tokenizer.pad_token_id+1 + 32768))+\
             # [self.boi_token_id,self.eoi_token_id,self.img_token_id,self.eof_token_id]+\
             # [16, 9, 15,17, 20]

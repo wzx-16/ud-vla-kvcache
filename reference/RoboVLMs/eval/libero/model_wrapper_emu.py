@@ -1,4 +1,5 @@
 import json
+import math
 import torch
 import numpy as np
 from queue import Queue
@@ -22,6 +23,13 @@ from emu3.mllm.modeling_emu3 import (
 )
 from transformers import LogitsProcessor
 from emu3.sampling import get_mask_chedule
+
+try:
+    from .remdm_sampler import loop_remask_positions, remdm_step
+except ImportError:
+    # The LIBERO entry points also load this file as a top-level module.
+    from remdm_sampler import loop_remask_positions, remdm_step
+
 import time
 import logging
 import matplotlib.pyplot as plt
@@ -291,7 +299,7 @@ class EmuVLAModel:
 
         if self.use_fast: 
             last_token_id = self.tokenizer.pad_token_id - 1
-            allowed_token_ids = list(range(last_token_id - self.action_tokenizer.vocab_size, last_token_id + 1)) + [self.eoa_token_id]
+            allowed_token_ids = list(range(last_token_id - self.action_tokenizer.vocab_size + 1, last_token_id + 1)) + [self.eoa_token_id]
             action_id_processor = ActionIDConstraintLogitsProcessor(allowed_token_ids)
             # print("final_inputs.input_ids:",final_inputs.input_ids)
             with torch.no_grad():
@@ -498,7 +506,7 @@ class EmuVLAModel_i_ia_dis(EmuVLAModel):
         if self.use_fast: 
             last_token_id = self.tokenizer.pad_token_id - 1#150618->151642
             # allowed_token_ids = list(range(last_token_id - self.action_tokenizer.vocab_size, last_token_id + 1)) + [self.eoa_token_id]
-            allowed_action_token_ids=list(range(last_token_id - self.action_tokenizer.vocab_size, last_token_id + 1)) + [self.eoa_token_id] # 1026
+            allowed_action_token_ids=list(range(last_token_id - self.action_tokenizer.vocab_size + 1, last_token_id + 1)) + [self.eoa_token_id] # 1025: FAST ids 0..vocab_size-1 map to last_token_id..last_token_id-vocab_size+1
             # allowed_image_token_ids = list(range(self.tokenizer.pad_token_id+1 , self.tokenizer.pad_token_id+1 + 32768))+\
             # [self.boi_token_id,self.eoi_token_id,self.img_token_id,self.eof_token_id]+\
             # [16, 9, 15,17, 20]
@@ -1484,7 +1492,7 @@ class EmuVLAModel_i_ia_dis_2stage(EmuVLAModel):
         if self.use_fast: 
             last_token_id = self.tokenizer.pad_token_id - 1#150618->151642
             # allowed_token_ids = list(range(last_token_id - self.action_tokenizer.vocab_size, last_token_id + 1)) + [self.eoa_token_id]
-            allowed_action_token_ids=list(range(last_token_id - self.action_tokenizer.vocab_size, last_token_id + 1)) + [self.eoa_token_id]
+            allowed_action_token_ids=list(range(last_token_id - self.action_tokenizer.vocab_size + 1, last_token_id + 1)) + [self.eoa_token_id]
             allowed_image_token_ids = list(range(151854 , 184622))+\
             [self.img_token_id,self.eof_token_id]+\
             [9, 15, 16,17, 20]
@@ -1779,6 +1787,17 @@ class DenoiseScheduler:
             self.apply_image_cap(masking, unknown_map, input_ids_gen, image_len, mask_token_id)
 
 
+def _mask_schedule_alpha(noise_schedule, progress):
+    """Convert an existing remaining-mask schedule to ReMDM's alpha."""
+    progress = float(progress)
+    if progress <= 0.0:
+        return 0.0
+    if progress >= 1.0:
+        return 1.0
+    mask_ratio = noise_schedule(torch.tensor(progress, dtype=torch.float32))
+    return float((1.0 - mask_ratio).clamp(min=0.0, max=1.0).item())
+
+
 def denoise_2phase_decoupled_capped(
     model,
     input_ids,
@@ -1803,10 +1822,18 @@ def denoise_2phase_decoupled_capped(
     prefix_next_logits=None,
     remove_action_tail=True,
     action_noise_schedule=None,
+    remdm_strategy='none',
+    remdm_eta=0.05,
+    remdm_temperature=1.0,
+    remdm_confidence=None,
+    remdm_stats=None,
+    remdm_loop_k=2,
+    remdm_loop_tail_freeze=3,
 ):
     use_kv_cache = past_key_values is not None and cached_prefix_input_ids is not None
     image_len = seq_len - 70
     action_len = 70
+    remdm_action_ids = None
     eoa_index_tuple = torch.where(input_ids_gen == 151845)
     if len(eoa_index_tuple[1]) > 0:
         eoa_index = eoa_index_tuple[1][0]
@@ -1912,6 +1939,11 @@ def denoise_2phase_decoupled_capped(
         if allowed_image_token_ids is not None:
             _restrict_logits_to_allowed_ids_(logits[:, :-70, :], allowed_image_token_ids)
 
+        # ReMDM temperature scaling is action-only; image sampling remains
+        # identical to the original two-phase MaskGIT path.
+        if remdm_strategy != 'none' and remdm_temperature != 1.0:
+            logits[:, image_len + 1:, :].div_(remdm_temperature)
+
         #sampled_ids, selected_probs = _sample_logits_in_chunks(logits, generator=generator)
         sampled_ids, probs = _sample_logits_reference(logits, generator=generator)
 
@@ -1919,31 +1951,125 @@ def denoise_2phase_decoupled_capped(
         sampled_ids = torch.where(unknown_map, sampled_ids, input_ids_gen)
 
         mask_ratio = noise_schedule(torch.tensor(ratio))
-        selected_probs = torch.gather(probs, -1, sampled_ids.long()[..., None]).squeeze(-1)
-        selected_probs = torch.where(unknown_map, selected_probs, torch.finfo(selected_probs.dtype).max)
+        clean_candidate_probs = torch.gather(
+            probs, -1, sampled_ids.long()[..., None]
+        ).squeeze(-1)
+        selected_probs = torch.where(
+            unknown_map,
+            clean_candidate_probs,
+            torch.finfo(clean_candidate_probs.dtype).max,
+        )
 
         temperature = temperature * (1.0 - ratio)
         image_mask_len = (image_len * mask_ratio).floor().unsqueeze(0).to(logits.device)
         action_phase_ratio = (phase2_step + 1) / phase2_total if phase2_total and phase2_total > 0 else 1.0
         action_schedule = action_noise_schedule if action_noise_schedule is not None else noise_schedule
-        action_mask_ratio = action_schedule(torch.tensor(action_phase_ratio))
-        action_mask_len = (action_len * action_mask_ratio).floor().unsqueeze(0).to(logits.device)
 
         img_unknown = unknown_map[:, :image_len].sum(dim=-1, keepdim=True)
-        act_unknown = unknown_map[:, image_len + 1:].sum(dim=-1, keepdim=True)
         image_mask_len = torch.clamp(image_mask_len, min=torch.zeros_like(image_mask_len), max=img_unknown)
-        action_mask_len = torch.clamp(action_mask_len, min=torch.zeros_like(action_mask_len), max=act_unknown)
 
         image_masking = mask_by_random_topk(image_mask_len, selected_probs[:, :image_len], temperature, generator=generator)
         boa_keep = torch.zeros(unknown_map[:, image_len:image_len + 1].shape, dtype=torch.bool, device=unknown_map.device)
-        action_mask_len = torch.clamp(action_mask_len, max=68)
-        action_masking = mask_by_random_topk(action_mask_len, selected_probs[:, image_len + 1:], temperature, generator=generator)
+        if remdm_strategy in ('none', 'loop'):
+            action_mask_ratio = action_schedule(torch.tensor(action_phase_ratio))
+            action_mask_len = (action_len * action_mask_ratio).floor().unsqueeze(0).to(logits.device)
+            act_unknown = unknown_map[:, image_len + 1:].sum(dim=-1, keepdim=True)
+            action_mask_len = torch.clamp(
+                action_mask_len,
+                min=torch.zeros_like(action_mask_len),
+                max=act_unknown,
+            )
+            action_mask_len = torch.clamp(action_mask_len, max=68)
+            action_masking = mask_by_random_topk(
+                action_mask_len,
+                selected_probs[:, image_len + 1:],
+                temperature,
+                generator=generator,
+            )
+            if remdm_strategy == 'loop':
+                # MaskGIT-style ReMDM loop (paper App. D.4): keep the
+                # confidence-ordered reveal above untouched and remask the k
+                # lowest-confidence already-committed tokens; the absolute
+                # mask-count schedule re-reveals them on later steps.  The
+                # last remdm_loop_tail_freeze steps never remask so every
+                # re-decode still has reveal steps behind it.
+                in_loop_window = (
+                    phase2_step is not None
+                    and phase2_total
+                    and phase2_step < phase2_total - remdm_loop_tail_freeze
+                )
+                if in_loop_window:
+                    loop_remask = loop_remask_positions(
+                        input_ids_gen[:, image_len + 1:],
+                        clean_candidate_probs[:, image_len + 1:],
+                        mask_token_id=mask_token_id,
+                        eoa_token_id=151845,
+                        k=remdm_loop_k,
+                    )
+                    action_masking = action_masking | loop_remask
+                    if remdm_stats is not None:
+                        remdm_stats['remasked'] = (
+                            remdm_stats.get('remasked', 0) + loop_remask.sum()
+                        )
+                if remdm_stats is not None:
+                    remdm_stats['unmasked'] = (
+                        remdm_stats.get('unmasked', 0)
+                        + (unknown_map[:, image_len + 1:] & ~action_masking).sum()
+                    )
+        else:
+            if phase2_step is None or phase2_total is None or phase2_total <= 0:
+                raise ValueError('ReMDM requires a non-empty phase-2 action schedule')
+            action_alpha_t = _mask_schedule_alpha(
+                action_schedule, phase2_step / phase2_total
+            )
+            action_alpha_s = _mask_schedule_alpha(
+                action_schedule, (phase2_step + 1) / phase2_total
+            )
+            if not (
+                math.isfinite(action_alpha_t)
+                and math.isfinite(action_alpha_s)
+            ):
+                raise ValueError(
+                    'The action mask schedule must produce finite values'
+                )
+            if action_alpha_s + 1e-7 < action_alpha_t:
+                raise ValueError(
+                    'The action mask schedule must monotonically reveal tokens'
+                )
+            remdm_output = remdm_step(
+                input_ids_gen[:, image_len + 1:],
+                sampled_ids[:, image_len + 1:],
+                clean_candidate_probs[:, image_len + 1:],
+                mask_token_id=mask_token_id,
+                alpha_t=action_alpha_t,
+                alpha_s=action_alpha_s,
+                strategy=remdm_strategy,
+                eta=remdm_eta,
+                confidence=remdm_confidence,
+                generator=generator,
+                validate_tensor_values=False,
+                synchronize_statistics=False,
+            )
+            remdm_action_ids = remdm_output.transition_ids
+            sampled_ids[:, image_len + 1:] = remdm_output.clean_ids
+            if remdm_confidence is not None:
+                remdm_confidence.copy_(remdm_output.confidence)
+            if remdm_stats is not None:
+                remdm_stats['remasked'] = (
+                    remdm_stats.get('remasked', 0) + remdm_output.num_remasked
+                )
+                remdm_stats['unmasked'] = (
+                    remdm_stats.get('unmasked', 0) + remdm_output.num_unmasked
+                )
+            action_masking = remdm_action_ids.eq(mask_token_id)
 
     masking = torch.cat([image_masking, boa_keep, action_masking], dim=1)
     if scheduler is not None:
         scheduler.step(masking, unknown_map, input_ids_gen, image_len, mask_token_id)
 
     input_ids_gen = torch.where(masking, mask_token_id, sampled_ids)
+    if remdm_action_ids is not None:
+        input_ids_gen[:, image_len + 1:] = remdm_action_ids
     # With the full-prefix cache the suffix (input_ids) is exactly the generated
     # region, so the last seq_len tokens always correspond to input_ids_gen in
     # both the KV-cache and non-KV-cache paths.
@@ -2317,6 +2443,30 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled_capped(EmuVLAModel):
                 "action_noise_schedule='custom' requires exactly 40 phase-2 steps "
                 "(steps - image_steps_phase1 == 40)"
             )
+        self.remdm_strategy = kwargs.get('remdm_strategy', 'none')
+        self.remdm_eta = float(kwargs.get('remdm_eta', 0.05))
+        self.remdm_temperature = float(kwargs.get('remdm_temperature', 1.0))
+        if self.remdm_strategy not in {'none', 'cap', 'rescale', 'confidence', 'loop'}:
+            raise ValueError(
+                'remdm_strategy must be one of: none, cap, rescale, confidence, loop'
+            )
+        if not 0.0 <= self.remdm_eta <= 1.0:
+            raise ValueError('remdm_eta must be in [0, 1]')
+        self.remdm_loop_k = int(kwargs.get('remdm_loop_k', 2))
+        self.remdm_loop_tail_freeze = int(kwargs.get('remdm_loop_tail_freeze', 3))
+        if self.remdm_loop_k < 1:
+            raise ValueError('remdm_loop_k must be >= 1')
+        if self.remdm_loop_tail_freeze < 1:
+            raise ValueError('remdm_loop_tail_freeze must be >= 1')
+        if (
+            not math.isfinite(self.remdm_temperature)
+            or self.remdm_temperature <= 0.0
+        ):
+            raise ValueError('remdm_temperature must be finite and positive')
+        if self.remdm_strategy != 'none' and not (
+            0 <= self.image_steps_phase1 < self.steps
+        ):
+            raise ValueError('ReMDM requires at least one phase-2 action step')
         self.debug_image = kwargs.get('debug_image', False)
         self.use_kv_cache = kwargs.get('use_kv_cache', True)
         self.remove_action_tail = kwargs.get('remove_action_tail', True)
@@ -2334,6 +2484,10 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled_capped(EmuVLAModel):
         self.use_dllm_cache = (
             self.use_dllm_cache_phase1 or self.use_dllm_cache_phase2
         )
+        if self.remdm_strategy != 'none' and self.use_dllm_cache:
+            raise ValueError(
+                'ReMDM does not yet support dLLM feature-cache denoising'
+            )
         self.dllm_refresh_interval = max(1, int(kwargs.get('dllm_refresh_interval', 4)))
         self.dllm_transfer_ratio = float(kwargs.get('dllm_transfer_ratio', 0.25))
         if not 0.0 <= self.dllm_transfer_ratio <= 1.0:
@@ -2360,6 +2514,8 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled_capped(EmuVLAModel):
         self.dllm_cache_phase1_skips = 0
         self.dllm_cache_phase2_refreshes = 0
         self.dllm_cache_phase2_skips = 0
+        self.remdm_remasks = 0
+        self.remdm_unmasks = 0
         self.use_vote_ensemble = kwargs.get('use_vote_ensemble', use_vote_ensemble)
         self.ensemble_mode = kwargs.get('ensemble_mode', 'lasthalf_maxgap')
         self.ensemble_topk = kwargs.get('ensemble_topk', 5)
@@ -2383,6 +2539,11 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled_capped(EmuVLAModel):
         print('self.image_steps_phase1:', self.image_steps_phase1)
         print('self.image_cap_ratio:', self.image_cap_ratio)
         print('action_noise_schedule:', self.action_noise_schedule)
+        print('remdm_strategy:', self.remdm_strategy)
+        print('remdm_eta:', self.remdm_eta)
+        print('remdm_temperature:', self.remdm_temperature)
+        print('remdm_loop_k:', self.remdm_loop_k)
+        print('remdm_loop_tail_freeze:', self.remdm_loop_tail_freeze)
         print('debug_image:', self.debug_image)
         print('use_kv_cache:', self.use_kv_cache)
         print('remove_action_tail:', self.remove_action_tail)
@@ -2545,13 +2706,20 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled_capped(EmuVLAModel):
             history = [pos_inputs]
 
         last_token_id = self.tokenizer.pad_token_id - 1
-        allowed_action_token_ids = list(range(last_token_id - self.action_tokenizer.vocab_size, last_token_id + 1)) + [self.eoa_token_id]
+        allowed_action_token_ids = list(range(last_token_id - self.action_tokenizer.vocab_size + 1, last_token_id + 1)) + [self.eoa_token_id]
         allowed_image_token_ids = list(range(151854, 184622)) + [self.img_token_id, self.eof_token_id] + [16, 9, 15, 17, 20]
         mask_schedule = get_mask_chedule('cosine')
         action_mask_schedule = get_mask_chedule(self.action_noise_schedule)
         temperature = 1
         seq_len = 747 + 70
         mask_token_id = 151848
+        if (
+            self.remdm_strategy != 'none'
+            and mask_token_id in allowed_action_token_ids
+        ):
+            raise ValueError(
+                'ReMDM clean candidates must exclude the mask token'
+            )
         input_ids_gen = make_mask(
             history[0]['input_ids'],
             mask_token_id,
@@ -2577,9 +2745,24 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled_capped(EmuVLAModel):
             if self.use_kv_cache:
                 self.kv_cache_misses += 1
 
-        generator = torch.Generator(device=self.device).manual_seed(42)
+        # Vary the seed per env step: a fixed seed makes the ReMDM
+        # remask/reveal pattern one deterministic template repeated for every
+        # action chunk of the whole evaluation (the thresholds are
+        # state-independent), while staying reproducible across runs.
+        generator = torch.Generator(device=self.device).manual_seed(
+            42 + self.rollout_step_counter
+        )
         phase2_total = self.steps - self.image_steps_phase1
         phase2_raw_chunks = []
+        remdm_confidence = None
+        if self.remdm_strategy == 'confidence':
+            remdm_confidence = torch.full(
+                (input_ids_gen.shape[0], 69),
+                float('inf'),
+                dtype=torch.float32,
+                device=input_ids_gen.device,
+            )
+        remdm_step_stats = {'remasked': 0, 'unmasked': 0}
 
         # Each phase has an independent enable flag and refresh cadence.
         dllm_active_phase1 = self.use_dllm_cache_phase1 and kv_cache is not None
@@ -2674,6 +2857,13 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled_capped(EmuVLAModel):
                                 and not (image_only and dllm_active)
                             ),
                             action_noise_schedule=action_mask_schedule,
+                            remdm_strategy=self.remdm_strategy,
+                            remdm_eta=self.remdm_eta,
+                            remdm_temperature=self.remdm_temperature,
+                            remdm_confidence=remdm_confidence,
+                            remdm_stats=remdm_step_stats,
+                            remdm_loop_k=self.remdm_loop_k,
+                            remdm_loop_tail_freeze=self.remdm_loop_tail_freeze,
                         )
 
                     if dllm_refresh:
@@ -2719,6 +2909,8 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled_capped(EmuVLAModel):
                             im.save(f'./image_log/image_phase1/image_phase1_{self.count:03d}.jpg')
                             self.count += 1
 
+            self.remdm_remasks += int(remdm_step_stats['remasked'])
+            self.remdm_unmasks += int(remdm_step_stats['unmasked'])
             outputs = sampled_ids
             elapsed = time.perf_counter() - start
             self.inference_time.append(outputs.shape[-1] / elapsed)

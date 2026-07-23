@@ -1,0 +1,525 @@
+"""Pure-PyTorch transitions for ReMasking Discrete Diffusion Models.
+
+This module implements the two-branch ReMDM posterior from Wang et al.,
+"Remasking Discrete Diffusion Models with Inference-Time Scaling" (Eq. 6),
+and the validity bound and schedules described around Eq. 7.  It deliberately
+contains no LIBERO or model-wrapper dependencies so it can be tested on CPU and
+called on action-token tensors directly.
+
+The caller samples one mask-free clean candidate per position from the model's
+zero-mask distribution.  At positions that are already unmasked, the clean
+candidate is canonicalized to the current token, matching the carry-over
+parameterization used by masked diffusion models.  The ReMDM posterior then
+reduces to one Bernoulli draw between that clean token and ``mask_token_id``.
+"""
+
+from typing import NamedTuple, Optional, Union
+
+import torch
+
+
+ScalarOrTensor = Union[float, torch.Tensor]
+
+
+class ReMDMCoefficients(NamedTuple):
+    """Per-position probabilities defining a ReMDM transition.
+
+    ``sigma`` is the remasking probability for a currently decoded token.
+    ``clean_if_unmasked`` and ``clean_if_masked`` are the clean-token mixture
+    coefficients in the two branches of the ReMDM posterior (paper Eq. 6).
+    """
+
+    sigma: torch.Tensor
+    clean_if_unmasked: torch.Tensor
+    clean_if_masked: torch.Tensor
+
+
+class ReMDMStepOutput(NamedTuple):
+    """Result of one action-only ReMDM transition."""
+
+    transition_ids: torch.Tensor
+    clean_ids: torch.Tensor
+    confidence: Optional[torch.Tensor]
+    num_remasked: Union[int, torch.Tensor]
+    num_unmasked: Union[int, torch.Tensor]
+
+    @property
+    def next_ids(self) -> torch.Tensor:
+        """Alias for ``transition_ids`` for iterative sampler call sites."""
+
+        return self.transition_ids
+
+
+_INTEGER_DTYPES = {
+    torch.uint8,
+    torch.int8,
+    torch.int16,
+    torch.int32,
+    torch.int64,
+}
+_STRATEGIES = {"cap", "rescale", "confidence"}
+
+
+def _validate_ids(current_ids: torch.Tensor, mask_token_id: int) -> None:
+    if not isinstance(current_ids, torch.Tensor):
+        raise TypeError("current_ids must be a torch.Tensor")
+    if current_ids.ndim != 2:
+        raise ValueError(
+            "current_ids must be an action-only [batch, action_tokens] tensor"
+        )
+    if current_ids.dtype not in _INTEGER_DTYPES:
+        raise TypeError("current_ids must have an integer dtype")
+    if isinstance(mask_token_id, bool) or not isinstance(mask_token_id, int):
+        raise TypeError("mask_token_id must be an integer")
+
+
+def _coefficient_dtype(*values: object) -> torch.dtype:
+    # fp32 avoids unstable low-precision schedule arithmetic during bf16/fp16
+    # model inference, while retaining fp64 when explicitly requested.
+    for value in values:
+        if isinstance(value, torch.Tensor) and value.dtype == torch.float64:
+            return torch.float64
+    return torch.float32
+
+
+def _broadcast_probability(
+    value: ScalarOrTensor,
+    name: str,
+    reference: torch.Tensor,
+    dtype: torch.dtype,
+    validate_values: bool,
+) -> torch.Tensor:
+    if isinstance(value, torch.Tensor) and not value.is_floating_point():
+        raise TypeError("{} must be floating point".format(name))
+    try:
+        tensor = torch.as_tensor(value, device=reference.device, dtype=dtype)
+    except (TypeError, ValueError) as exc:
+        raise TypeError("{} must be a float or torch.Tensor".format(name)) from exc
+    try:
+        tensor, _ = torch.broadcast_tensors(
+            tensor, torch.empty(reference.shape, device=reference.device, dtype=dtype)
+        )
+    except RuntimeError as exc:
+        raise ValueError(
+            "{} is not broadcastable to current_ids shape {}".format(
+                name, tuple(reference.shape)
+            )
+        ) from exc
+    if validate_values:
+        if not bool(torch.isfinite(tensor).all().item()):
+            raise ValueError("{} must contain only finite values".format(name))
+        if bool(((tensor < 0) | (tensor > 1)).any().item()):
+            raise ValueError("{} must be in [0, 1]".format(name))
+    return tensor
+
+
+def _validate_eta(eta: float) -> float:
+    if isinstance(eta, bool) or not isinstance(eta, (int, float)):
+        raise TypeError("eta must be a scalar float")
+    eta = float(eta)
+    if not 0.0 <= eta <= 1.0:
+        raise ValueError("eta must be in [0, 1]")
+    return eta
+
+
+def _canonical_confidence(
+    confidence: torch.Tensor,
+    current_ids: torch.Tensor,
+    mask_token_id: int,
+    dtype: torch.dtype,
+    validate_values: bool,
+) -> torch.Tensor:
+    if not isinstance(confidence, torch.Tensor):
+        raise TypeError("confidence must be a torch.Tensor")
+    if confidence.shape != current_ids.shape:
+        raise ValueError("confidence must have the same shape as current_ids")
+    if confidence.device != current_ids.device:
+        raise ValueError("confidence must be on the same device as current_ids")
+    if not confidence.is_floating_point():
+        raise TypeError("confidence must have a floating-point dtype")
+
+    masked = current_ids.eq(mask_token_id)
+    active_confidence = confidence[~masked]
+    if validate_values and active_confidence.numel() > 0:
+        if not bool(torch.isfinite(active_confidence).all().item()):
+            raise ValueError("confidence must be finite at unmasked positions")
+        if bool(
+            ((active_confidence < 0) | (active_confidence > 1)).any().item()
+        ):
+            raise ValueError(
+                "confidence must be a sampled-token probability in [0, 1]"
+            )
+
+    # The paper's confidence state psi is the sampled-token probability at the
+    # most recent mask -> token event.  +inf makes masked positions contribute
+    # exactly zero to exp(-psi), including when every position is masked.
+    canonical = confidence.to(dtype=dtype).clone()
+    canonical.masked_fill_(masked, float("inf"))
+    return canonical
+
+
+def remdm_coefficients(
+    current_ids: torch.Tensor,
+    *,
+    mask_token_id: int,
+    alpha_t: ScalarOrTensor,
+    alpha_s: ScalarOrTensor,
+    strategy: str,
+    eta: float = 1.0,
+    confidence: Optional[torch.Tensor] = None,
+    validate_tensor_values: bool = True,
+) -> ReMDMCoefficients:
+    """Compute exact ReMDM posterior coefficients for action-token positions.
+
+    Args:
+        current_ids: Integer tensor shaped ``[batch, action_tokens]`` holding
+            :math:`z_t`.
+        mask_token_id: ID of the absorbing mask token.
+        alpha_t: Clean-data probability at the current (noisier) time.  A
+            scalar or tensor broadcastable to ``current_ids``.
+        alpha_s: Clean-data probability at the next (less noisy) time.  It
+            must be broadcastable and satisfy ``alpha_s >= alpha_t``.
+        strategy: One of ``"cap"``, ``"rescale"``, or ``"confidence"``.
+        eta: Cap or rescale value in ``[0, 1]``.  The standalone confidence
+            strategy uses the full schedule bound and does not rescale it.
+        confidence: Positive sampled-token probabilities stored at the most
+            recent mask-to-token event.  Required by ``"confidence"``;
+            values at masked positions are ignored and treated as ``+inf``.
+        validate_tensor_values: Check tensor values for finite/range/schedule
+            invariants. Evaluation code may disable these synchronizing checks
+            after validating its invariant scalar configuration.
+
+    Returns:
+        Per-position ``sigma`` and the two clean-token coefficients from the
+        posterior in Eq. 6 of the ReMDM paper.
+
+    Notes:
+        The paper bounds sigma by ``min(1, (1-alpha_s)/alpha_t)``.  At
+        ``alpha_t == 0`` its continuous safe extension is one.  At the terminal
+        boundary ``alpha_s == 1`` it is set to zero so a final transition can
+        never leave a mask behind.  The otherwise unreachable degenerate case
+        ``alpha_t == alpha_s == 1`` likewise uses a clean coefficient of one.
+    """
+
+    _validate_ids(current_ids, mask_token_id)
+    if strategy not in _STRATEGIES:
+        raise ValueError(
+            "strategy must be one of {}".format(", ".join(sorted(_STRATEGIES)))
+        )
+    eta = _validate_eta(eta)
+
+    dtype = _coefficient_dtype(alpha_t, alpha_s, confidence)
+    alpha_t_tensor = _broadcast_probability(
+        alpha_t, "alpha_t", current_ids, dtype, validate_tensor_values
+    )
+    alpha_s_tensor = _broadcast_probability(
+        alpha_s, "alpha_s", current_ids, dtype, validate_tensor_values
+    )
+    if validate_tensor_values and bool(
+        (alpha_s_tensor < alpha_t_tensor).any().item()
+    ):
+        raise ValueError("alpha_s must be greater than or equal to alpha_t")
+
+    positive_alpha_t = alpha_t_tensor > 0
+    safe_alpha_t = torch.where(
+        positive_alpha_t, alpha_t_tensor, torch.ones_like(alpha_t_tensor)
+    )
+    ratio = (1.0 - alpha_s_tensor) / safe_alpha_t
+    sigma_max = torch.where(
+        positive_alpha_t,
+        torch.clamp(ratio, min=0.0, max=1.0),
+        torch.ones_like(ratio),
+    )
+    # alpha_t=0, alpha_s=1 is algebraically underdetermined but the terminal
+    # distribution is clean.  This boundary choice enforces that invariant.
+    sigma_max = torch.where(
+        alpha_s_tensor == 1, torch.zeros_like(sigma_max), sigma_max
+    )
+
+    if strategy == "cap":
+        sigma = torch.minimum(sigma_max, torch.full_like(sigma_max, eta))
+    elif strategy == "rescale":
+        sigma = sigma_max * eta
+    else:
+        if confidence is None:
+            raise ValueError("confidence is required for strategy='confidence'")
+        canonical_confidence = _canonical_confidence(
+            confidence,
+            current_ids,
+            mask_token_id,
+            dtype,
+            validate_tensor_values,
+        )
+        active = current_ids.ne(mask_token_id)
+        unnormalized = torch.where(
+            active, torch.exp(-canonical_confidence), torch.zeros_like(sigma_max)
+        )
+        normalizer = unnormalized.sum(dim=-1, keepdim=True)
+        confidence_weight = torch.where(
+            normalizer > 0,
+            unnormalized / normalizer.clamp_min(torch.finfo(dtype).tiny),
+            torch.zeros_like(unnormalized),
+        )
+        sigma = sigma_max * confidence_weight
+
+    clean_if_unmasked = 1.0 - sigma
+    denominator = 1.0 - alpha_t_tensor
+    numerator = alpha_s_tensor - (1.0 - sigma) * alpha_t_tensor
+    clean_if_masked = torch.where(
+        denominator > 0,
+        numerator / denominator.clamp_min(torch.finfo(dtype).tiny),
+        torch.ones_like(numerator),
+    )
+
+    # Rounding at valid schedule boundaries can produce tiny excursions.  The
+    # clamp is numerical only; validation and sigma_max enforce the equations.
+    clean_if_unmasked = clean_if_unmasked.clamp_(0.0, 1.0)
+    clean_if_masked = clean_if_masked.clamp_(0.0, 1.0)
+    return ReMDMCoefficients(sigma, clean_if_unmasked, clean_if_masked)
+
+
+def remdm_step(
+    current_ids: torch.Tensor,
+    clean_candidate_ids: torch.Tensor,
+    clean_candidate_probs: torch.Tensor,
+    *,
+    mask_token_id: int,
+    alpha_t: ScalarOrTensor,
+    alpha_s: ScalarOrTensor,
+    strategy: str,
+    eta: float = 1.0,
+    confidence: Optional[torch.Tensor] = None,
+    generator: Optional[torch.Generator] = None,
+    validate_tensor_values: bool = True,
+    synchronize_statistics: bool = True,
+) -> ReMDMStepOutput:
+    """Sample one exact ReMDM transition on an action-only token tensor.
+
+    ``clean_candidate_ids`` and ``clean_candidate_probs`` should come from one
+    categorical sample of the model's clean distribution after assigning zero
+    probability to the mask token.  Only candidates at currently masked
+    positions are consumed.  At unmasked positions, the current IDs are used as
+    the effective clean candidates to guarantee carry-over semantics.
+
+    Confidence is a persistent state tensor.  When supplied, a mask-to-token
+    transition stores that candidate's probability, a token-to-mask transition
+    resets it to ``+inf``, and all other positions retain their prior value.
+    This state is mandatory for ``strategy="confidence"`` and may optionally be
+    tracked while using the other schedules.
+
+    Args are otherwise identical to :func:`remdm_coefficients`.  ``generator``
+    is forwarded to :func:`torch.rand`, enabling deterministic CPU or CUDA
+    sampling without mutating a caller-managed generator other than advancing
+    its state. Setting validate_tensor_values to False skips validation
+    reductions that synchronize CUDA in a trusted evaluation hot path.
+    Setting synchronize_statistics to False returns scalar count tensors so
+    the caller can accumulate them on-device and synchronize once per rollout.
+    """
+
+    _validate_ids(current_ids, mask_token_id)
+    if not isinstance(clean_candidate_ids, torch.Tensor):
+        raise TypeError("clean_candidate_ids must be a torch.Tensor")
+    if clean_candidate_ids.shape != current_ids.shape:
+        raise ValueError(
+            "clean_candidate_ids must have the same shape as current_ids"
+        )
+    if clean_candidate_ids.device != current_ids.device:
+        raise ValueError(
+            "clean_candidate_ids must be on the same device as current_ids"
+        )
+    if clean_candidate_ids.dtype != current_ids.dtype:
+        raise TypeError(
+            "clean_candidate_ids must have the same integer dtype as current_ids"
+        )
+    if not isinstance(clean_candidate_probs, torch.Tensor):
+        raise TypeError("clean_candidate_probs must be a torch.Tensor")
+    if clean_candidate_probs.shape != current_ids.shape:
+        raise ValueError(
+            "clean_candidate_probs must have the same shape as current_ids"
+        )
+    if clean_candidate_probs.device != current_ids.device:
+        raise ValueError(
+            "clean_candidate_probs must be on the same device as current_ids"
+        )
+    if not clean_candidate_probs.is_floating_point():
+        raise TypeError("clean_candidate_probs must have a floating-point dtype")
+    if validate_tensor_values:
+        if not bool(torch.isfinite(clean_candidate_probs).all().item()):
+            raise ValueError(
+                "clean_candidate_probs must contain only finite values"
+            )
+        if bool(
+            (
+                (clean_candidate_probs < 0) | (clean_candidate_probs > 1)
+            ).any().item()
+        ):
+            raise ValueError("clean_candidate_probs must be in [0, 1]")
+    if generator is not None and not isinstance(generator, torch.Generator):
+        raise TypeError("generator must be a torch.Generator or None")
+
+    currently_masked = current_ids.eq(mask_token_id)
+    if validate_tensor_values and bool(
+        clean_candidate_ids.eq(mask_token_id).any().item()
+    ):
+        raise ValueError(
+            "clean_candidate_ids must obey zero-mask semantics"
+        )
+    effective_clean_ids = torch.where(
+        currently_masked, clean_candidate_ids, current_ids
+    )
+
+    coefficients = remdm_coefficients(
+        current_ids,
+        mask_token_id=mask_token_id,
+        alpha_t=alpha_t,
+        alpha_s=alpha_s,
+        strategy=strategy,
+        eta=eta,
+        confidence=confidence,
+        validate_tensor_values=validate_tensor_values,
+    )
+    clean_probability = torch.where(
+        currently_masked,
+        coefficients.clean_if_masked,
+        coefficients.clean_if_unmasked,
+    )
+    uniform = torch.rand(
+        current_ids.shape,
+        dtype=clean_probability.dtype,
+        device=current_ids.device,
+        generator=generator,
+    )
+    choose_clean = uniform < clean_probability
+    transition_ids = torch.where(
+        choose_clean,
+        effective_clean_ids,
+        torch.full_like(current_ids, mask_token_id),
+    )
+
+    remasked = current_ids.ne(mask_token_id) & transition_ids.eq(mask_token_id)
+    unmasked = currently_masked & transition_ids.ne(mask_token_id)
+
+    next_confidence: Optional[torch.Tensor]
+    if confidence is None:
+        next_confidence = None
+    else:
+        # Preserve the caller's confidence dtype while canonicalizing all
+        # currently/next masked positions to the documented +inf sentinel.
+        if validate_tensor_values:
+            _canonical_confidence(
+                confidence,
+                current_ids,
+                mask_token_id,
+                _coefficient_dtype(confidence),
+                validate_tensor_values,
+            )
+        next_confidence = confidence.clone()
+        next_confidence.masked_fill_(currently_masked, float("inf"))
+        next_confidence[unmasked] = clean_candidate_probs[unmasked].to(
+            dtype=next_confidence.dtype
+        )
+        next_confidence[remasked] = float("inf")
+
+    num_remasked = remasked.sum()
+    num_unmasked = unmasked.sum()
+    if synchronize_statistics:
+        num_remasked = int(num_remasked.item())
+        num_unmasked = int(num_unmasked.item())
+
+    return ReMDMStepOutput(
+        transition_ids=transition_ids,
+        clean_ids=effective_clean_ids,
+        confidence=next_confidence,
+        num_remasked=num_remasked,
+        num_unmasked=num_unmasked,
+    )
+
+
+def loop_remask_positions(
+    current_ids: torch.Tensor,
+    committed_probs: torch.Tensor,
+    *,
+    mask_token_id: int,
+    eoa_token_id: int,
+    k: int,
+) -> torch.Tensor:
+    """Select up to ``k`` committed positions to remask, lowest confidence first.
+
+    Implements the MaskGIT-style ReMDM loop (paper Appendix D.4, used there
+    for LLaDA): instead of the ancestral per-position Bernoulli remask, a
+    fixed number of the lowest-confidence committed tokens are remasked each
+    step and the caller's reveal schedule re-decodes them later.
+
+    The first ``eoa_token_id`` occurrence and every position at or after it
+    are frozen (never selected).  The evaluation loop hides the post-EOA tail
+    from the model input while keeping it committed in the sampler state, so
+    remasking there would desynchronize the transition state from the state
+    the denoiser conditioned on.
+
+    Args:
+        current_ids: Integer ``[batch, action_tokens]`` state before the step.
+        committed_probs: The model's current probability of the token held at
+            each position.  Values at masked positions are ignored.
+        mask_token_id: ID of the absorbing mask token.
+        eoa_token_id: ID of the end-of-action token delimiting the chunk.
+        k: Maximum number of positions to remask per row.
+
+    Returns:
+        Boolean tensor shaped like ``current_ids`` marking positions to
+        remask.  Rows with fewer than ``k`` eligible positions select all of
+        them; rows with none select nothing.
+    """
+
+    _validate_ids(current_ids, mask_token_id)
+    if isinstance(eoa_token_id, bool) or not isinstance(eoa_token_id, int):
+        raise TypeError("eoa_token_id must be an integer")
+    if isinstance(k, bool) or not isinstance(k, int):
+        raise TypeError("k must be an integer")
+    if k < 0:
+        raise ValueError("k must be non-negative")
+    if not isinstance(committed_probs, torch.Tensor):
+        raise TypeError("committed_probs must be a torch.Tensor")
+    if committed_probs.shape != current_ids.shape:
+        raise ValueError(
+            "committed_probs must have the same shape as current_ids"
+        )
+    if committed_probs.device != current_ids.device:
+        raise ValueError(
+            "committed_probs must be on the same device as current_ids"
+        )
+    if not committed_probs.is_floating_point():
+        raise TypeError("committed_probs must have a floating-point dtype")
+
+    remask = torch.zeros_like(current_ids, dtype=torch.bool)
+    seq_len = current_ids.shape[1]
+    if k == 0 or seq_len == 0:
+        return remask
+
+    positions = torch.arange(seq_len, device=current_ids.device)
+    position_grid = positions.unsqueeze(0).expand(current_ids.shape[0], -1)
+    is_eoa = current_ids.eq(eoa_token_id)
+    # First-EOA index per row via a masked min; rows without EOA freeze
+    # nothing (sentinel seq_len keeps every position eligible).
+    first_eoa = torch.where(
+        is_eoa, position_grid, torch.full_like(position_grid, seq_len)
+    ).min(dim=1).values
+    frozen = position_grid >= first_eoa.unsqueeze(1)
+
+    eligible = current_ids.ne(mask_token_id) & ~frozen
+    confidence = torch.where(
+        eligible,
+        committed_probs.float(),
+        torch.full_like(committed_probs, float("inf"), dtype=torch.float32),
+    )
+    values, indices = confidence.topk(min(k, seq_len), dim=1, largest=False)
+    remask.scatter_(1, indices, torch.isfinite(values))
+    return remask
+
+
+__all__ = [
+    "ReMDMCoefficients",
+    "ReMDMStepOutput",
+    "loop_remask_positions",
+    "remdm_coefficients",
+    "remdm_step",
+]

@@ -5,6 +5,7 @@ import traceback
 import argparse
 import json
 import logging
+import math
 from pathlib import Path
 import time
 import sys
@@ -384,6 +385,53 @@ def parser_args():
                  "custom uses 2 tokens/step for the first 30 of 40 phase-2 steps, then 1 token/step. "
                  "pow with K<1 (e.g. pow0.5, pow0.75) front-loads reveals to match FAST's low->high frequency token order.")
     parser.add_argument(
+        "--remdm_strategy",
+        default="none",
+        choices=["none", "cap", "rescale", "confidence", "loop"],
+        help=(
+            "Training-free ReMDM posterior for phase-2 action tokens. "
+            "'none' preserves the original MaskGIT-style sampler. "
+            "'loop' keeps the confidence-ordered MaskGIT reveal and adds a "
+            "fixed-count lowest-confidence remask loop (paper App. D.4); "
+            "the first EOA and its tail are frozen once committed."
+        ),
+    )
+    parser.add_argument(
+        "--remdm_loop_k",
+        default=2,
+        type=int,
+        help=(
+            "ReMDM 'loop' strategy: how many of the lowest-confidence "
+            "committed action tokens are remasked per phase-2 step."
+        ),
+    )
+    parser.add_argument(
+        "--remdm_loop_tail_freeze",
+        default=3,
+        type=int,
+        help=(
+            "ReMDM 'loop' strategy: number of final phase-2 steps during "
+            "which remasking is disabled, so late remasks keep reveal steps "
+            "behind them (>= 2 recommended)."
+        ),
+    )
+    parser.add_argument(
+        "--remdm_eta",
+        default=0.05,
+        type=float,
+        help=(
+            "ReMDM remasking strength in [0, 1]: eta_cap for 'cap' and "
+            "eta_rescale for 'rescale'. The confidence strategy follows the "
+            "paper and does not use eta."
+        ),
+    )
+    parser.add_argument(
+        "--remdm_temperature",
+        default=1.0,
+        type=float,
+        help="Positive softmax temperature used by the ReMDM action denoiser.",
+    )
+    parser.add_argument(
         "--use_dllm_cache",
         action="store_true",
         help="Deprecated compatibility alias for --use_dllm_cache_phase2.",
@@ -423,9 +471,31 @@ def parser_args():
         parser.error("--dllm_refresh_interval must be at least 1")
     if not 0.0 <= args.dllm_transfer_ratio <= 1.0:
         parser.error("--dllm_transfer_ratio must be in [0, 1]")
+    if not 0.0 <= args.remdm_eta <= 1.0:
+        parser.error("--remdm_eta must be in [0, 1]")
+    if not math.isfinite(args.remdm_temperature) or args.remdm_temperature <= 0.0:
+        parser.error("--remdm_temperature must be finite and positive")
+    if args.remdm_loop_k < 1:
+        parser.error("--remdm_loop_k must be >= 1")
+    if args.remdm_loop_tail_freeze < 1:
+        parser.error("--remdm_loop_tail_freeze must be >= 1")
+    remdm_requested = args.remdm_strategy != "none"
+    if remdm_requested and not args.dis_i2a_2phase_decoupled_capped:
+        parser.error(
+            "--remdm_strategy requires --dis_i2a_2phase_decoupled_capped"
+        )
     if dllm_requested and not args.dis_i2a_2phase_decoupled_capped:
         parser.error(
             "dLLM cache flags require --dis_i2a_2phase_decoupled_capped"
+        )
+    if remdm_requested and dllm_requested:
+        parser.error(
+            "ReMDM currently supports the normal denoiser (with or without "
+            "prefix KV cache), but not dLLM feature-cache steps"
+        )
+    if remdm_requested and not 0 <= args.image_steps_phase1 < args.steps:
+        parser.error(
+            "ReMDM requires 0 <= --image_steps_phase1 < --steps"
         )
     if dllm_phase1_requested and not 0 < args.image_steps_phase1 <= args.steps:
         parser.error(
@@ -506,6 +576,11 @@ def main():
             image_steps_phase1=args.image_steps_phase1,
             image_cap_ratio=args.image_cap_ratio,
             action_noise_schedule=args.action_noise_schedule,
+            remdm_strategy=args.remdm_strategy,
+            remdm_eta=args.remdm_eta,
+            remdm_temperature=args.remdm_temperature,
+            remdm_loop_k=args.remdm_loop_k,
+            remdm_loop_tail_freeze=args.remdm_loop_tail_freeze,
             debug_image=args.debug_image,
             use_vote_ensemble=args.use_vote_ensemble,
             ensemble_mode=args.ensemble_mode,
@@ -556,56 +631,111 @@ def main():
         world_size=args.world_size,
     )
 
-    if not args.no_nccl:
-        dist.destroy_process_group()
-    speed_mean = np.mean(model.inference_time)
-    speed_min = np.min(model.inference_time)
-    speed_max = np.max(model.inference_time)
-    print("speed_mean:", speed_mean)
-    print("speed_min:", speed_min)
-    print("speed_max:", speed_max)
-    speed_info = {
-        "speed_mean": float(speed_mean),
-        "speed_min": float(speed_min),
-        "speed_max": float(speed_max),
-        "inference_time": [float(x) for x in model.inference_time],
-    }
-    if hasattr(model, "remove_action_tail"):
-        speed_info["remove_action_tail"] = bool(model.remove_action_tail)
-    if hasattr(model, "use_dllm_cache"):
-        speed_info.update({
-            "use_dllm_cache": bool(model.use_dllm_cache),
-            "use_dllm_cache_phase1": bool(model.use_dllm_cache_phase1),
-            "use_dllm_cache_phase2": bool(model.use_dllm_cache_phase2),
-            "dllm_refresh_interval": int(model.dllm_refresh_interval),
-            "dllm_transfer_ratio": float(model.dllm_transfer_ratio),
-            "dllm_cache_refreshes": int(model.dllm_cache_refreshes),
-            "dllm_cache_skips": int(model.dllm_cache_skips),
-            "dllm_cache_phase1_refreshes": int(model.dllm_cache_phase1_refreshes),
-            "dllm_cache_phase1_skips": int(model.dllm_cache_phase1_skips),
-            "dllm_cache_phase2_refreshes": int(model.dllm_cache_phase2_refreshes),
-            "dllm_cache_phase2_skips": int(model.dllm_cache_phase2_skips),
-        })
-    if hasattr(model, "kv_cache_hits"):
-        speed_info.update({
-            "use_kv_cache": bool(getattr(model, "use_kv_cache", False)),
-            "kv_cache_hits": model.kv_cache_hits,
-            "kv_cache_misses": model.kv_cache_misses,
-            "kv_cache_prefix_tokens": model.kv_cache_prefix_tokens,
-            "kv_cache_suffix_tokens": model.kv_cache_suffix_tokens,
-        })
-        if hasattr(model, "action_kv_cache_hits"):
+    ddp_initialized = dist.is_available() and dist.is_initialized()
+    metrics_rank = dist.get_rank() if ddp_initialized else args.rank
+    metrics_world_size = dist.get_world_size() if ddp_initialized else 1
+
+    local_inference_time = [float(x) for x in model.inference_time]
+    if ddp_initialized and metrics_world_size > 1:
+        gathered_inference_time = [None] * metrics_world_size
+        dist.all_gather_object(gathered_inference_time, local_inference_time)
+        inference_time = [
+            value
+            for rank_values in gathered_inference_time
+            for value in rank_values
+        ]
+    else:
+        inference_time = local_inference_time
+
+    remdm_remasks = None
+    remdm_unmasks = None
+    if hasattr(model, "remdm_strategy"):
+        remdm_remasks = int(model.remdm_remasks)
+        remdm_unmasks = int(model.remdm_unmasks)
+        if ddp_initialized and metrics_world_size > 1:
+            collective_device = (
+                torch.device("cuda", torch.cuda.current_device())
+                if str(dist.get_backend()).lower() == "nccl"
+                else torch.device("cpu")
+            )
+            remdm_counts = torch.tensor(
+                [remdm_remasks, remdm_unmasks],
+                dtype=torch.long,
+                device=collective_device,
+            )
+            dist.all_reduce(remdm_counts, op=dist.ReduceOp.SUM)
+            remdm_remasks, remdm_unmasks = [
+                int(value) for value in remdm_counts.cpu().tolist()
+            ]
+
+    if metrics_rank == 0:
+        if inference_time:
+            speed_mean = float(np.mean(inference_time))
+            speed_min = float(np.min(inference_time))
+            speed_max = float(np.max(inference_time))
+        else:
+            speed_mean = None
+            speed_min = None
+            speed_max = None
+        print("speed_mean:", speed_mean)
+        print("speed_min:", speed_min)
+        print("speed_max:", speed_max)
+        speed_info = {
+            "speed_mean": speed_mean,
+            "speed_min": speed_min,
+            "speed_max": speed_max,
+            "inference_time": inference_time,
+        }
+        if hasattr(model, "remove_action_tail"):
+            speed_info["remove_action_tail"] = bool(model.remove_action_tail)
+        if hasattr(model, "use_dllm_cache"):
             speed_info.update({
-                "action_kv_cache_hits": model.action_kv_cache_hits,
-                "action_kv_cache_misses": model.action_kv_cache_misses,
-                "action_kv_cache_prefix_tokens": model.action_kv_cache_prefix_tokens,
-                "action_kv_cache_suffix_tokens": model.action_kv_cache_suffix_tokens,
+                "use_dllm_cache": bool(model.use_dllm_cache),
+                "use_dllm_cache_phase1": bool(model.use_dllm_cache_phase1),
+                "use_dllm_cache_phase2": bool(model.use_dllm_cache_phase2),
+                "dllm_refresh_interval": int(model.dllm_refresh_interval),
+                "dllm_transfer_ratio": float(model.dllm_transfer_ratio),
+                "dllm_cache_refreshes": int(model.dllm_cache_refreshes),
+                "dllm_cache_skips": int(model.dllm_cache_skips),
+                "dllm_cache_phase1_refreshes": int(model.dllm_cache_phase1_refreshes),
+                "dllm_cache_phase1_skips": int(model.dllm_cache_phase1_skips),
+                "dllm_cache_phase2_refreshes": int(model.dllm_cache_phase2_refreshes),
+                "dllm_cache_phase2_skips": int(model.dllm_cache_phase2_skips),
             })
-            print("action_kv_cache_hits:", model.action_kv_cache_hits)
-            print("action_kv_cache_misses:", model.action_kv_cache_misses)
-        print("kv_cache_hits:", model.kv_cache_hits)
-        print("kv_cache_misses:", model.kv_cache_misses)
-    json.dump(speed_info, open(os.path.join(eval_log_dir, f"speed_info.json"), "w"))
+        if hasattr(model, "remdm_strategy"):
+            speed_info.update({
+                "remdm_strategy": str(model.remdm_strategy),
+                "remdm_eta": float(model.remdm_eta),
+                "remdm_temperature": float(model.remdm_temperature),
+                "remdm_loop_k": int(model.remdm_loop_k),
+                "remdm_loop_tail_freeze": int(model.remdm_loop_tail_freeze),
+                "remdm_remasks": remdm_remasks,
+                "remdm_unmasks": remdm_unmasks,
+            })
+        if hasattr(model, "kv_cache_hits"):
+            speed_info.update({
+                "use_kv_cache": bool(getattr(model, "use_kv_cache", False)),
+                "kv_cache_hits": model.kv_cache_hits,
+                "kv_cache_misses": model.kv_cache_misses,
+                "kv_cache_prefix_tokens": model.kv_cache_prefix_tokens,
+                "kv_cache_suffix_tokens": model.kv_cache_suffix_tokens,
+            })
+            if hasattr(model, "action_kv_cache_hits"):
+                speed_info.update({
+                    "action_kv_cache_hits": model.action_kv_cache_hits,
+                    "action_kv_cache_misses": model.action_kv_cache_misses,
+                    "action_kv_cache_prefix_tokens": model.action_kv_cache_prefix_tokens,
+                    "action_kv_cache_suffix_tokens": model.action_kv_cache_suffix_tokens,
+                })
+                print("action_kv_cache_hits:", model.action_kv_cache_hits)
+                print("action_kv_cache_misses:", model.action_kv_cache_misses)
+            print("kv_cache_hits:", model.kv_cache_hits)
+            print("kv_cache_misses:", model.kv_cache_misses)
+        with open(os.path.join(eval_log_dir, "speed_info.json"), "w") as f:
+            json.dump(speed_info, f)
+
+    if not args.no_nccl and ddp_initialized:
+        dist.destroy_process_group()
 
 
 if __name__ == "__main__":

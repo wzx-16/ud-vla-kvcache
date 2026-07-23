@@ -46,3 +46,51 @@ cd reference/RoboVLMs
 # 1 GPU inference, modify the {task_suite_name} for different tasks
 bash scripts/libero/run_eval_libero_univla_dis_libero10_mutilgpu.sh 
 ```
+
+### Training-free ReMDM action sampling
+
+The two-phase DDP evaluator can use the exact ReMDM posterior from
+[Wang et al.](https://arxiv.org/abs/2503.00307) for the 69 generated action
+positions in phase 2. Image-token denoising and the image cap retain their
+existing MaskGIT behavior. The action schedule is converted to ReMDM's clean
+probability as `alpha = 1 - remaining_mask_ratio`.
+
+The sampler is opt-in:
+
+- `--remdm_strategy cap`: `sigma = min(remdm_eta, sigma_max)`
+- `--remdm_strategy rescale`: `sigma = remdm_eta * sigma_max`
+- `--remdm_strategy confidence`: remask in inverse proportion to the
+  probability stored when each action token was last decoded
+- `--remdm_strategy none` (default): preserve the original sampler
+
+For the 40-step action phase in the standard 72/32 setup, start with the capped
+sampler and sweep `--remdm_eta` around `0.05`:
+
+```shell
+cd /root/autodl-tmp/projects/ud-vla-kvcache/reference/RoboVLMs
+
+env -u EGL_VISIBLE_DEVICES -u MUJOCO_EGL_DEVICE_ID \
+  CUDA_VISIBLE_DEVICES=0,1,2,3 \
+  LIBERO_ROOT=/root/autodl-tmp/projects/UD-VLA/reference/LIBERO \
+  PYTHONPATH=/root/autodl-tmp/projects/UD-VLA/reference/LIBERO:${PYTHONPATH:-} \
+  MUJOCO_GL=egl PYOPENGL_PLATFORM=egl PYTHONUNBUFFERED=1 \
+  NUMBA_DISABLE_JIT=1 \
+  torchrun --nproc_per_node=2 --master_addr=localhost --master_port=29612 \
+  eval/libero/evaluate_libero_emu_ddp.py \
+  --emu_hub /root/autodl-tmp/projects/ud-vla-kvcache/pretrain/UD-VLA_LIBERO \
+  --vq_hub /root/autodl-tmp/projects/ud-vla-kvcache/pretrain/Emu3-Stage1 \
+  --vision_hub /root/autodl-tmp/projects/ud-vla-kvcache/pretrain/Emu3-VisionTokenizer \
+  --no_nccl --no_action_ensemble --task_suite_name libero_goal \
+  --dis_i2a_2phase_decoupled_capped \
+  --steps 72 --image_steps_phase1 32 --image_cap_ratio 1 \
+  --disable_action_tail_removal \
+  --remdm_strategy cap --remdm_eta 0.05 --remdm_temperature 1.0 \
+  --cache_root /root/autodl-tmp/projects/ud-vla-kvcache/reference/RoboVLMs/results/libero_eval_goal_remdm/eval_20260721 \
+  --action_tokenizer /root/autodl-tmp/projects/ud-vla-kvcache/pretrain/fast_libero_all_t10_s50
+```
+
+Prefix KV caching remains supported. ReMDM currently rejects
+`--use_dllm_cache`, `--use_dllm_cache_phase1`, and
+`--use_dllm_cache_phase2` because those feature-cache steps have a separate
+token-transition implementation. Each run records the ReMDM configuration plus
+cumulative `remdm_remasks` and `remdm_unmasks` in `speed_info.json`.
