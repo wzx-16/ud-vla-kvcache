@@ -2459,6 +2459,15 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled_capped(EmuVLAModel):
         if self.remdm_loop_tail_freeze < 1:
             raise ValueError('remdm_loop_tail_freeze must be >= 1')
         if (
+            self.remdm_strategy == 'loop'
+            and self.remdm_loop_tail_freeze >= self.steps - self.image_steps_phase1
+        ):
+            print(
+                '[remdm] WARNING: remdm_loop_tail_freeze >= phase-2 steps; '
+                'the loop window is empty and sampling degrades to the '
+                'baseline sampler'
+            )
+        if (
             not math.isfinite(self.remdm_temperature)
             or self.remdm_temperature <= 0.0
         ):

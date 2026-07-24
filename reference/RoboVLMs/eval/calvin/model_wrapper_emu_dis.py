@@ -43,12 +43,19 @@ from emu3.sampling import get_mask_chedule
 from emu3.mllm import Emu3Tokenizer, Emu3ForCausalLM, Emu3Processor
 from emu3.mllm import Emu3MoE
 from emu3.mllm.modeling_emu3 import (
+    apply_rotary_pos_emb,
     attn_mask_image_blocks_bidir_after_second,
     build_blockwise_attn_mask as emu3_build_blockwise_attn_mask,
     build_blockwise_attn_mask_v3,
+    repeat_kv,
 )
 from transformers import LogitsProcessor
 import time
+import math
+
+# The ReMDM loop sampler is shared with the LIBERO evaluation.
+sys.path.append(str(Path(__file__).absolute().parents[1] / "libero"))
+from remdm_sampler import loop_remask_positions
 class ActionIDConstraintLogitsProcessor(LogitsProcessor):
     def __init__(self, allowed_token_ids):
         """
@@ -190,9 +197,9 @@ class EmuVLAModel:   # 输出仅action, 标准自回归生成
         if self.action_tokenizer_path is not None:
             fast_path = self.action_tokenizer_path
         elif self.normalize_action:
-            fast_path = '/root/autodl-tmp/projects/UD-VLA/pretrain/fast_calvin_abcd_a10_s50'
+            fast_path = '/mnt/storage/users/liangyiwen/projects/ud-vla-fix-attn/pretrain/fast_calvin_abcd_a10_s50'
         else:
-            fast_path = '/root/autodl-tmp/projects/UD-VLA/pretrain/fast_calvin_abcd_a10_s50'
+            fast_path = '/mnt/storage/users/liangyiwen/projects/ud-vla-fix-attn/pretrain/fast_calvin_abcd_a10_s50'
 
         self.action_tokenizer = AutoProcessor.from_pretrained(fast_path, trust_remote_code=True)
 
@@ -580,6 +587,11 @@ class EmuVLAModel_i_ia_dis(EmuVLAModel):
         self.debug_image=kwargs.get("debug_image",False)
         # self.debug_image=True
         self.count=0
+        self.use_kv_cache=kwargs.get("use_kv_cache",True)
+        self.kv_cache_hits=0
+        self.kv_cache_misses=0
+        self.kv_cache_prefix_tokens=0
+        self.kv_cache_suffix_tokens=0
         print("self.window_size:",self.window_size)
         print("self.predict_action_frames:",self.predict_action_frames)
         print("self.max_new_tokens:",self.max_new_tokens)
@@ -587,6 +599,7 @@ class EmuVLAModel_i_ia_dis(EmuVLAModel):
         print("self.use_jacobi_generate:",self.use_jacobi_generate)
         print("self.steps:",self.steps)
         print("debug_image",self.debug_image)
+        print("use_kv_cache:",self.use_kv_cache)
 
 
     def step(self, obs, goal):
@@ -706,8 +719,14 @@ class EmuVLAModel_i_ia_dis(EmuVLAModel):
             input_ids_gen = make_mask(history[0]['input_ids'], mask_token_id,mask_begin=151852,mask_end=151853,new_action_len=70).to(self.device)  # 图像部分全部都mask! 
             # print("input_ids.shape:",final_inputs['input_ids'].shape)
             # print("input_ids_gen.shape:",input_ids_gen.shape)
-            input_ids=final_inputs['input_ids'].to(self.device)
-            input_ids=torch.cat([input_ids,input_ids_gen],dim=1).to(self.device)
+            prefix_input_ids=final_inputs['input_ids'].to(self.device)
+
+            kv_cache = prepare_denoise_kv_cache(self.model, prefix_input_ids) if self.use_kv_cache else None
+            if kv_cache is not None:
+                self.kv_cache_hits += 1
+                self.kv_cache_prefix_tokens += kv_cache['cached_prefix_input_ids'].shape[1]
+            elif self.use_kv_cache:
+                self.kv_cache_misses += 1
 
             with torch.no_grad():
                 generator = torch.Generator(device=self.device).manual_seed(42)
@@ -721,6 +740,13 @@ class EmuVLAModel_i_ia_dis(EmuVLAModel):
                 for step in range(total_steps):
                     ratio = 1.0 * (step + 1) / total_steps
                     noise_schedule = mask_schedule
+                    if kv_cache is not None:
+                        input_ids = torch.cat([kv_cache['bridge_input_ids'], input_ids_gen], dim=1).to(self.device)
+                        kv_attention_mask = _cached_suffix_attention_mask(self.model, kv_cache['cached_prefix_input_ids'], input_ids)
+                        self.kv_cache_suffix_tokens += input_ids.shape[1]
+                    else:
+                        input_ids=torch.cat([prefix_input_ids,input_ids_gen],dim=1).to(self.device)
+                        kv_attention_mask = None
                     input_ids, input_ids_gen, temperature, sampled_ids = denoise(
                         self.model, 
                         input_ids, 
@@ -737,8 +763,11 @@ class EmuVLAModel_i_ia_dis(EmuVLAModel):
                         temperature,
                         allowed_action_token_ids,
                         allowed_image_token_ids,
+                        past_key_values=kv_cache['past_key_values'] if kv_cache is not None else None,
+                        cached_prefix_input_ids=kv_cache['cached_prefix_input_ids'] if kv_cache is not None else None,
+                        kv_attention_mask=kv_attention_mask,
                         )
-                outputs = sampled_ids#
+                outputs = sampled_ids
                 # print("outputs:",outputs)
         
                 end = time.perf_counter()
@@ -867,8 +896,12 @@ def denoise(
     temperature=1,
     allowed_action_token_ids=None,
     allowed_image_token_ids=None,
+    past_key_values=None,
+    cached_prefix_input_ids=None,
+    kv_attention_mask=None,
+):
     # eoa_index=None,
-    ):
+    # step: int = 0,   # [DEBUG] kv-cache
     # if uncond_input_ids is not None and config.training.guidance_scale > 0:
     #     uncond_input_ids = torch.cat(
     #         [uncond_prefix, input_ids[:, config.dataset.preprocessing.max_seq_length + 1:]], dim=1)
@@ -890,8 +923,21 @@ def denoise(
             input_ids[:,-seq_len+eoa_index+1:]=mask_token_id
         
 
-    logits = forward(model, input_ids, attention_mask=attention_mask)
+    use_kv_cache = past_key_values is not None and cached_prefix_input_ids is not None
+    if use_kv_cache:
+        if kv_attention_mask is None:
+            kv_attention_mask = _cached_suffix_attention_mask(model, cached_prefix_input_ids, input_ids)
+        logits = forward(
+            model,
+            input_ids,
+            attention_mask=kv_attention_mask,
+            past_key_values=past_key_values,
+            use_cache=True,
+        )
+    else:
+        logits = forward(model, input_ids, attention_mask=attention_mask)
     logits = logits[:, -(seq_len + 1):-1, :]  # [1, 817, 184622]  不需要考虑前面的无噪image
+    logits = logits.float()
     # print("logits.shape:", logits.shape)
     if allowed_action_token_ids is not None:
         mask = torch.full_like(logits[:,-70:,:], float('-inf'))
@@ -980,10 +1026,12 @@ def denoise_image(
             use_cache=True,
         )
     else:
-        if attention_mask is None:
-            attention_mask = _full_denoise_attention_mask(model, input_ids)
-        logits = forward(model, input_ids, attention_mask=attention_mask)
+        # if attention_mask is None:
+        #     attention_mask = _full_denoise_attention_mask(model, input_ids)
+        # logits = forward(model, input_ids, attention_mask=attention_mask)
+        logits = forward(model, input_ids)
     logits = logits[:, -(seq_len + 1):-1, :]
+    logits = logits.float()
     # print("logits.shape:", logits.shape)
     # if allowed_action_token_ids is not None:
     #     mask = torch.full_like(logits[:,-1:,:], float('-inf'))
@@ -1083,6 +1131,7 @@ def denoise_action(
         logits = torch.cat([prefix_next_logits, logits[:, :seq_len - 1, :]], dim=1)
     else:
         logits = logits[:, -(seq_len + 1):-1, :]
+    logits = logits.float()
     # print("logits.shape:", logits.shape)
     if allowed_action_token_ids is not None:
         mask = torch.full_like(logits, float('-inf'))
@@ -1351,14 +1400,25 @@ def _cached_suffix_attention_mask(model, cached_prefix_input_ids, cached_input_i
     dtype = model.dtype
     if base_model is not None and getattr(base_model, 'use_blockwise_attn_mask', False):
         try:
-            mask = _build_blockwise_attn_mask_v4(
+            # mask = _build_blockwise_attn_mask_v4(
+            #     full_input_ids,
+            #     boi_token_id=151852,
+            #     boa_token_id=151844,
+            #     pad_token_id=151643,
+            #     return_bool_mask=False,
+            #     past_key_values_length=0,
+            #     allow_missing_boa=True,
+            # )
+            mask = build_blockwise_attn_mask_v3(
                 full_input_ids,
                 boi_token_id=151852,
+                eoi_token_id=151853,
                 boa_token_id=151844,
+                eoa_token_id=151845,
                 pad_token_id=151643,
+                include_boundary_as_image=True,
                 return_bool_mask=False,
                 past_key_values_length=0,
-                allow_missing_boa=True,
             )
         except Exception as exc:
             _warn_kv_once('suffix_v4_to_legacy', f'[kv-cache] falling back to legacy blockwise suffix mask: {exc}')
@@ -1409,6 +1469,36 @@ def prepare_denoise_kv_cache(model, prefix_input_ids):
         'past_key_values': outputs['past_key_values'],
         'cached_prefix_input_ids': cached_prefix_input_ids,
         'bridge_input_ids': bridge_input_ids,
+    }
+
+def prepare_denoise_kv_cache_full(model, prefix_input_ids):
+    """Cache the complete conditioning prefix for phase-2 dLLM caching.
+
+    The observation tokens form a bidirectional attention block. Holding the
+    final prefix token out as a bridge changes the cached representation of
+    that block and also leaves an 818-row decoder suffix, while the dLLM
+    feature cache is defined over the 817 generated rows. The first generated
+    token is predicted by the final prefix logit stored here.
+    """
+    if prefix_input_ids.shape[1] < 1:
+        return None
+    try:
+        prefix_attention_mask = _prefix_cache_attention_mask(model, prefix_input_ids)
+        outputs = model(
+            input_ids=prefix_input_ids,
+            attention_mask=prefix_attention_mask,
+            use_cache=True,
+        )
+    except Exception as exc:
+        _warn_kv_once(
+            'prepare_full_disabled',
+            f'[kv-cache] full-prefix cache disabled for this step: {type(exc).__name__}: {exc}',
+        )
+        return None
+    return {
+        'past_key_values': outputs['past_key_values'],
+        'cached_prefix_input_ids': prefix_input_ids,
+        'prefix_next_logits': outputs['logits'][:, -1:, :].detach().clone(),
     }
 
 
@@ -2066,3 +2156,1095 @@ def mask_by_random_topk(mask_len, probs, temperature=1.0, generator=None):
     cut_off = torch.gather(sorted_confidence, 1, mask_len.long())
     masking = confidence < cut_off
     return masking
+
+
+def _restrict_logits_to_allowed_ids_(logits, allowed_token_ids):
+    allowed_token_ids = torch.as_tensor(
+        allowed_token_ids,
+        dtype=torch.long,
+        device=logits.device,
+    )
+    allowed_logits = logits.index_select(2, allowed_token_ids).clone()
+    logits.fill_(-float("inf"))
+    logits.index_copy_(2, allowed_token_ids, allowed_logits)
+    return logits
+
+
+class DllmFeatureCache:
+    """Per-layer dLLM feature cache for CALVIN two-phase denoising."""
+
+    def __init__(self, model, prefix_past_key_values, prefix_len, gen_len):
+        base = model.model
+        if hasattr(prefix_past_key_values, "to_legacy_cache"):
+            prefix_past_key_values = prefix_past_key_values.to_legacy_cache()
+        self.layers = base.layers
+        self.num_layers = len(base.layers)
+        self.prefix_kv = prefix_past_key_values
+        self.prefix_len = int(prefix_len)
+        self.gen_len = int(gen_len)
+        self.k = [None] * self.num_layers
+        self.v = [None] * self.num_layers
+        self.attn = [None] * self.num_layers
+        self.mlp = [None] * self.num_layers
+        self._raw_k = [None] * self.num_layers
+        self.ready = False
+
+    def capture_refresh(self, run_forward):
+        """Run one normal joint denoise step while capturing decoder features."""
+        self.ready = False
+
+        def save(store, idx):
+            def hook(module, inputs, output):
+                store[idx] = output[0] if isinstance(output, tuple) else output
+
+            return hook
+
+        handles = []
+        for idx, layer in enumerate(self.layers):
+            handles.append(
+                layer.self_attn.k_proj.register_forward_hook(save(self._raw_k, idx))
+            )
+            handles.append(
+                layer.self_attn.v_proj.register_forward_hook(save(self.v, idx))
+            )
+            handles.append(
+                layer.self_attn.register_forward_hook(save(self.attn, idx))
+            )
+            handles.append(layer.mlp.register_forward_hook(save(self.mlp, idx)))
+        try:
+            result = run_forward()
+        finally:
+            for handle in handles:
+                handle.remove()
+        self._finalize()
+        return result
+
+    def _finalize(self):
+        """Convert captured suffix K projections to absolute-position RoPE K."""
+        attn0 = self.layers[0].self_attn
+        n_kv = attn0.num_key_value_heads
+        head_dim = attn0.head_dim
+        total_len = self.prefix_len + self.gen_len
+        pos_ids = None
+        for idx, layer in enumerate(self.layers):
+            raw = self._raw_k[idx]
+            if raw is None or raw.shape[1] != self.gen_len:
+                actual = None if raw is None else raw.shape[1]
+                raise RuntimeError(
+                    "dLLM refresh captured an unexpected suffix length: "
+                    f"expected {self.gen_len}, got {actual}"
+                )
+            bsz = raw.shape[0]
+            key_states = raw.view(
+                bsz,
+                self.gen_len,
+                n_kv,
+                head_dim,
+            ).transpose(1, 2)
+            cos, sin = layer.self_attn.rotary_emb(key_states, seq_len=total_len)
+            if pos_ids is None:
+                pos_ids = torch.arange(
+                    self.prefix_len,
+                    total_len,
+                    device=raw.device,
+                ).unsqueeze(0)
+            key_states, _ = apply_rotary_pos_emb(
+                key_states,
+                key_states,
+                cos,
+                sin,
+                pos_ids,
+            )
+            self.k[idx] = key_states.contiguous()
+            self._raw_k[idx] = None
+        self.ready = True
+
+
+def denoise_2phase_dllm_cached(
+    model,
+    input_ids,
+    input_ids_gen,
+    feature_cache,
+    generator,
+    ratio,
+    mask_token_id,
+    noise_schedule,
+    seq_len=747 + 70,
+    image_temperature=1.0,
+    action_temperature=1.0,
+    allowed_action_token_ids=None,
+    allowed_image_token_ids=None,
+    phase2_step=None,
+    phase2_total=None,
+    kv_attention_mask=None,
+    prefix_next_logits=None,
+    transfer_ratio=0.25,
+    image_only=False,
+    action_noise_schedule=None,
+):
+    """Run one approximate dLLM-cached CALVIN denoise iteration."""
+    base = model.model
+    image_len = seq_len - 70
+    action_len = 70
+    device = input_ids.device
+
+    if input_ids.shape[0] != 1:
+        raise ValueError("dLLM V-verify currently supports batch size 1 only")
+    if input_ids.shape[1] != seq_len or feature_cache.gen_len != seq_len:
+        raise ValueError(
+            "dLLM requires a full-prefix cache and an exact generated suffix "
+            f"of length {seq_len}; got input={input_ids.shape[1]}, "
+            f"cache={feature_cache.gen_len}"
+        )
+    if kv_attention_mask is None:
+        raise ValueError("dLLM cached steps require a precomputed suffix attention mask")
+
+    eoa_index_tuple = torch.where(input_ids_gen == 151845)
+    if len(eoa_index_tuple[1]) > 0:
+        eoa_index = int(eoa_index_tuple[1][0])
+        if eoa_index < seq_len - 1:
+            input_ids[:, -seq_len + eoa_index + 1:] = mask_token_id
+
+    bsz = input_ids.shape[0]
+    gen_len = feature_cache.gen_len
+    prefix_len = feature_cache.prefix_len
+    total_len = prefix_len + gen_len
+    if image_only:
+        action_rows = torch.empty(0, dtype=torch.long, device=device)
+    else:
+        action_rows = torch.arange(image_len, gen_len, device=device)
+    num_replace = min(
+        image_len,
+        max(0, int(image_len * transfer_ratio)),
+    )
+
+    hidden_states = base.embed_tokens(input_ids)
+    attn0 = base.layers[0].self_attn
+    n_heads = attn0.num_heads
+    n_kv = attn0.num_key_value_heads
+    head_dim = attn0.head_dim
+    n_rep = n_heads // n_kv
+    cos, sin = attn0.rotary_emb(hidden_states, seq_len=total_len)
+
+    for idx, layer in enumerate(base.layers):
+        attn = layer.self_attn
+        residual = hidden_states
+        normed = layer.input_layernorm(hidden_states)
+        value_new = attn.v_proj(normed)
+
+        if num_replace > 0:
+            similarity = torch.nn.functional.cosine_similarity(
+                value_new[:, :image_len].float(),
+                feature_cache.v[idx][:, :image_len].float(),
+                dim=-1,
+            )
+            image_rows = torch.topk(
+                similarity[0],
+                k=num_replace,
+                largest=False,
+            ).indices.sort().values
+            rows = torch.cat([image_rows, action_rows])
+        else:
+            rows = action_rows
+        feature_cache.v[idx] = value_new
+
+        if rows.numel() == 0:
+            hidden_states = residual + feature_cache.attn[idx]
+            residual = hidden_states
+            hidden_states = residual + feature_cache.mlp[idx]
+            continue
+
+        selected = normed.index_select(1, rows)
+        query_states = attn.q_proj(selected).view(
+            bsz,
+            rows.numel(),
+            n_heads,
+            head_dim,
+        ).transpose(1, 2)
+        key_selected = attn.k_proj(selected).view(
+            bsz,
+            rows.numel(),
+            n_kv,
+            head_dim,
+        ).transpose(1, 2)
+        positions = (prefix_len + rows).unsqueeze(0)
+        query_states, key_selected = apply_rotary_pos_emb(
+            query_states,
+            key_selected,
+            cos,
+            sin,
+            positions,
+        )
+        feature_cache.k[idx].index_copy_(2, rows, key_selected)
+
+        value_full = value_new.view(
+            bsz,
+            gen_len,
+            n_kv,
+            head_dim,
+        ).transpose(1, 2)
+        prefix_key, prefix_value = feature_cache.prefix_kv[idx][:2]
+        key_states = repeat_kv(
+            torch.cat([prefix_key, feature_cache.k[idx]], dim=2),
+            n_rep,
+        )
+        value_states = repeat_kv(
+            torch.cat([prefix_value, value_full], dim=2),
+            n_rep,
+        )
+        attention_mask_rows = kv_attention_mask.index_select(2, rows)
+        attention_output = torch.nn.functional.scaled_dot_product_attention(
+            query_states.contiguous(),
+            key_states.contiguous(),
+            value_states.contiguous(),
+            attn_mask=attention_mask_rows,
+            dropout_p=0.0,
+            is_causal=False,
+        )
+        attention_output = attn.o_proj(
+            attention_output.transpose(1, 2).reshape(
+                bsz,
+                rows.numel(),
+                attn.hidden_size,
+            )
+        )
+        feature_cache.attn[idx].index_copy_(1, rows, attention_output)
+        hidden_states = residual + feature_cache.attn[idx]
+
+        residual = hidden_states
+        normed = layer.post_attention_layernorm(hidden_states)
+        mlp_output = layer.mlp(normed.index_select(1, rows))
+        feature_cache.mlp[idx].index_copy_(1, rows, mlp_output)
+        hidden_states = residual + feature_cache.mlp[idx]
+
+    hidden_states = base.norm(hidden_states)
+    logits = model.lm_head(hidden_states)
+    if prefix_next_logits is None:
+        prefix_logit = torch.zeros_like(logits[:, :1, :])
+    else:
+        prefix_logit = prefix_next_logits.to(
+            device=logits.device,
+            dtype=logits.dtype,
+        )
+    logits = torch.cat([prefix_logit, logits[:, :seq_len - 1, :]], dim=1)
+
+    if not image_only and allowed_action_token_ids is not None:
+        _restrict_logits_to_allowed_ids_(
+            logits[:, -action_len:, :],
+            allowed_action_token_ids,
+        )
+    if allowed_image_token_ids is not None:
+        _restrict_logits_to_allowed_ids_(
+            logits[:, :-action_len, :],
+            allowed_image_token_ids,
+        )
+
+    probs = logits.softmax(dim=-1)
+    sampled = probs.reshape(-1, logits.size(-1))
+    sampled_ids = torch.multinomial(
+        sampled,
+        1,
+        generator=generator,
+    )[:, 0].view(*logits.shape[:-1])
+
+    unknown_map = input_ids_gen == mask_token_id
+    sampled_ids = torch.where(unknown_map, sampled_ids, input_ids_gen)
+    if image_only:
+        sampled_ids[:, image_len + 1:] = mask_token_id
+    mask_ratio = noise_schedule(torch.tensor(ratio))
+    selected_probs = torch.gather(
+        probs,
+        -1,
+        sampled_ids.long()[..., None],
+    ).squeeze(-1)
+    selected_probs = torch.where(
+        unknown_map,
+        selected_probs,
+        torch.finfo(selected_probs.dtype).max,
+    )
+
+    image_mask_len = (image_len * mask_ratio).floor().unsqueeze(0).to(logits.device)
+    if image_only:
+        action_phase_ratio = 0.0
+    elif phase2_total and phase2_total > 0:
+        action_phase_ratio = (phase2_step + 1) / phase2_total
+    else:
+        action_phase_ratio = 1.0
+    action_schedule = action_noise_schedule if action_noise_schedule is not None else noise_schedule
+    action_mask_ratio = action_schedule(torch.tensor(action_phase_ratio))
+    action_mask_len = (action_len * action_mask_ratio).floor().unsqueeze(0).to(logits.device)
+    action_temperature = action_temperature * (1.0 - action_phase_ratio)
+
+    image_unknown = unknown_map[:, :image_len].sum(dim=-1, keepdim=True)
+    action_unknown = unknown_map[:, image_len + 1:].sum(dim=-1, keepdim=True)
+    image_mask_len = torch.clamp(
+        image_mask_len,
+        min=torch.zeros_like(image_mask_len),
+        max=image_unknown,
+    )
+    action_mask_len = torch.clamp(
+        action_mask_len,
+        min=torch.zeros_like(action_mask_len),
+        max=action_unknown,
+    )
+
+    image_masking = mask_by_random_topk(
+        image_mask_len,
+        selected_probs[:, :image_len],
+        image_temperature,
+        generator=generator,
+    )
+    boa_keep = torch.zeros(
+        unknown_map[:, image_len:image_len + 1].shape,
+        dtype=torch.bool,
+        device=unknown_map.device,
+    )
+    action_mask_len = torch.clamp(action_mask_len, max=68)
+    if image_only:
+        action_masking = torch.ones_like(unknown_map[:, image_len + 1:])
+    else:
+        action_masking = mask_by_random_topk(
+            action_mask_len,
+            selected_probs[:, image_len + 1:],
+            action_temperature,
+            generator=generator,
+        )
+
+    image_temperature = image_temperature * (1.0 - ratio)
+    masking = torch.cat([image_masking, boa_keep, action_masking], dim=1)
+    input_ids_gen = torch.where(masking, mask_token_id, sampled_ids)
+    input_ids[:, -seq_len:] = input_ids_gen
+    return (
+        input_ids,
+        input_ids_gen,
+        (image_temperature, action_temperature),
+        sampled_ids,
+    )
+
+
+class EmuVLAModel_i_ia_dis_2phase_decoupled(EmuVLAModel):
+    def __init__(self,emu_hub,vq_hub,vision_hub,device,raw_calvin=True,use_jacobi_generate=False,window_size=1,use_mutil_maxnewtokens=False,**kwargs):
+        super().__init__(
+            emu_hub,
+            vq_hub,
+            vision_hub,
+            device,
+            raw_calvin,
+            use_jacobi_generate,
+            action_tokenizer_path=kwargs.get("action_tokenizer"),
+        )
+        self.window_size=window_size
+
+        torch.set_printoptions(threshold=2000)
+        self.vision_queue = Queue(maxsize=self.window_size)
+        self.vision_gripper_queue = Queue(maxsize=self.window_size)
+        self.action_queue = Queue(maxsize=self.window_size - 1)
+        self.use_mutil_maxnewtokens=use_mutil_maxnewtokens
+        self.max_new_tokens=kwargs.get("max_new_tokens",747+70)
+        self.predict_action_frames=kwargs.get("action_chunk",10)
+        self.steps=kwargs.get("steps",72)
+        self.image_steps_phase1=kwargs.get("image_steps_phase1",32)
+        self.action_steps=kwargs.get("action_steps",28)
+        self.image_steps=kwargs.get("image_steps",self.image_steps_phase1*2)
+        # Mask schedule for the phase-2 ACTION region only (image keeps cosine).
+        # FAST tokens are DCT coefficients ordered low->high frequency, so a
+        # front-loaded reveal (e.g. custom, or pow0.75 / pow0.5: many commits
+        # early, few late) matches their energy compaction better than cosine,
+        # which back-loads ~70% of the reveals into the last half of phase-2.
+        self.action_noise_schedule=kwargs.get("action_noise_schedule","cosine")
+        phase2_total=self.steps-self.image_steps_phase1
+        if self.action_noise_schedule=="custom":
+            if phase2_total<=0:
+                raise ValueError(
+                    "action_noise_schedule='custom' requires steps > image_steps_phase1"
+                )
+            self.action_mask_schedule=get_mask_chedule("custom",total_steps=phase2_total)
+            rate=-(-70//phase2_total)
+            fast_steps=70-(rate-1)*phase2_total
+            print(
+                f"[custom schedule] phase-2 action reveal over {phase2_total} steps: "
+                f"{rate} tokens/step for {fast_steps} steps, "
+                f"then {rate-1} tokens/step for {phase2_total-fast_steps} steps "
+                f"(70-token logical span incl. BOA, so the first step reveals one fewer)"
+            )
+        else:
+            self.action_mask_schedule=get_mask_chedule(self.action_noise_schedule)
+        # MaskGIT-style ReMDM loop for phase-2 action tokens (shared with the
+        # LIBERO evaluation): confidence-ordered reveal plus a bounded
+        # lowest-confidence remask budget per step.
+        self.remdm_strategy = kwargs.get("remdm_strategy", "none")
+        self.remdm_temperature = float(kwargs.get("remdm_temperature", 1.0))
+        self.remdm_loop_k = int(kwargs.get("remdm_loop_k", 2))
+        self.remdm_loop_tail_freeze = int(kwargs.get("remdm_loop_tail_freeze", 3))
+        if self.remdm_strategy not in {"none", "loop"}:
+            raise ValueError("remdm_strategy must be one of: none, loop")
+        if (
+            not math.isfinite(self.remdm_temperature)
+            or self.remdm_temperature <= 0.0
+        ):
+            raise ValueError("remdm_temperature must be finite and positive")
+        if self.remdm_loop_k < 1:
+            raise ValueError("remdm_loop_k must be >= 1")
+        if self.remdm_loop_tail_freeze < 1:
+            raise ValueError("remdm_loop_tail_freeze must be >= 1")
+        if self.remdm_strategy != "none" and not (
+            0 <= self.image_steps_phase1 < self.steps
+        ):
+            raise ValueError("ReMDM requires at least one phase-2 action step")
+        if (
+            self.remdm_strategy == "loop"
+            and self.remdm_loop_tail_freeze >= self.steps - self.image_steps_phase1
+        ):
+            print(
+                "[remdm] WARNING: remdm_loop_tail_freeze >= phase-2 steps; "
+                "the loop window is empty and sampling degrades to the "
+                "baseline sampler"
+            )
+        self.remdm_remasks = 0
+        self.remdm_unmasks = 0
+        self.debug_image=kwargs.get("debug_image",False)
+        self.use_kv_cache=kwargs.get("use_kv_cache",True)
+        legacy_dllm_cache = bool(kwargs.get("use_dllm_cache",False))
+        self.use_dllm_cache_phase1 = bool(
+            kwargs.get("use_dllm_cache_phase1",False)
+        )
+        self.use_dllm_cache_phase2 = (
+            bool(kwargs.get("use_dllm_cache_phase2",False))
+            or legacy_dllm_cache
+        )
+        self.use_dllm_cache = (
+            self.use_dllm_cache_phase1
+            or self.use_dllm_cache_phase2
+        )
+        # Avoid the full FP32 vocabulary tensor only for this opt-in path;
+        # other Emu3 evaluators retain their existing inference dtype.
+        self.model.keep_inference_logits_in_model_dtype = self.use_dllm_cache
+        self.dllm_refresh_interval=max(
+            1,
+            int(kwargs.get("dllm_refresh_interval",4)),
+        )
+        self.dllm_transfer_ratio=float(kwargs.get("dllm_transfer_ratio",0.25))
+        if not 0.0 <= self.dllm_transfer_ratio <= 1.0:
+            raise ValueError("dllm_transfer_ratio must be in [0, 1]")
+        if self.use_dllm_cache and not 0 <= self.image_steps_phase1 <= self.steps:
+            raise ValueError(
+                "dLLM cache requires 0 <= image_steps_phase1 <= steps"
+            )
+        if self.use_dllm_cache_phase1 and self.image_steps_phase1 == 0:
+            raise ValueError(
+                "phase-1 dLLM cache requires image_steps_phase1 > 0"
+            )
+        if self.use_dllm_cache_phase2 and self.image_steps_phase1 == self.steps:
+            raise ValueError(
+                "phase-2 dLLM cache requires image_steps_phase1 < steps"
+            )
+        if self.remdm_strategy != "none" and self.use_dllm_cache:
+            raise ValueError(
+                "ReMDM does not yet support dLLM feature-cache denoising"
+            )
+        self.dllm_cache_refreshes=0
+        self.dllm_cache_skips=0
+        self.dllm_cache_phase1_refreshes=0
+        self.dllm_cache_phase1_skips=0
+        self.dllm_cache_phase2_refreshes=0
+        self.dllm_cache_phase2_skips=0
+        self.kv_cache_hits=0
+        self.kv_cache_misses=0
+        self.kv_cache_prefix_tokens=0
+        self.kv_cache_suffix_tokens=0
+        self.count=0
+        if self.use_dllm_cache and not self.use_kv_cache:
+            print("[dllm-cache] disabled because the prefix KV cache is disabled")
+        print("use EmuVLAModel_i_ia_dis_2phase_decoupled")
+        print("self.window_size:",self.window_size)
+        print("self.predict_action_frames:",self.predict_action_frames)
+        print("self.max_new_tokens:",self.max_new_tokens)
+        print("self.use_mutil_maxnewtokens:",self.use_mutil_maxnewtokens)
+        print("self.use_jacobi_generate:",self.use_jacobi_generate)
+        print("self.image_steps_phase1:",self.image_steps_phase1)
+        print("self.image_steps:",self.image_steps)
+        print("action_noise_schedule:",self.action_noise_schedule)
+        print("remdm_strategy:",self.remdm_strategy)
+        print("remdm_temperature:",self.remdm_temperature)
+        print("remdm_loop_k:",self.remdm_loop_k)
+        print("remdm_loop_tail_freeze:",self.remdm_loop_tail_freeze)
+        print("use_kv_cache:",self.use_kv_cache)
+        print("use_dllm_cache:",self.use_dllm_cache)
+        print("use_dllm_cache_phase1:",self.use_dllm_cache_phase1)
+        print("use_dllm_cache_phase2:",self.use_dllm_cache_phase2)
+        print("dllm_refresh_interval:",self.dllm_refresh_interval)
+        print("dllm_transfer_ratio:",self.dllm_transfer_ratio)
+
+
+    @torch.inference_mode()
+    def step(self, obs, goal):
+        """Step function."""
+        if self.debug_image:
+            image = obs["rgb_obs"]["rgb_static"]
+            image = Image.fromarray(image)
+            image.save(f"./log/image_origin/obs_{self.count:03d}.jpg")
+        image_code, gripper_code = self.preprocess(obs, goal, self.action_space)
+
+        prompt,neg_prompt = goal, ""
+
+        video_code = image_code.unsqueeze(1)
+        gripper_code = gripper_code.unsqueeze(1) if self.use_gripper else None
+
+        text_prompt = [self.tokenizer.bos_token + prompt]
+        text_tokens = self.processor.tokenizer(text_prompt)
+        text_tokens = BatchFeature(data={**text_tokens}, tensor_type='pt')
+
+        if self.video_mode:
+            kwargs = dict(
+                    mode='VLA_Video',
+                    padding="longest",
+                )
+            pos_inputs = self.processor.video_process(text=prompt, video_tokens=video_code, gripper_tokens=gripper_code ,context_frames=self.context_frames, frames = self.predict_frames, return_tensors="pt", **kwargs)
+        else:
+            pos_inputs = self.processor.video_process(text=prompt, video_tokens=video_code, gripper_tokens=gripper_code ,context_frames=self.context_frames, frames = self.predict_frames, return_tensors="pt", **self.kwargs)
+            neg_inputs = self.processor.video_process(text=neg_prompt, video_tokens=video_code, gripper_tokens=gripper_code, context_frames=self.context_frames, frames = self.predict_frames, return_tensors="pt",**self.kwargs)
+
+        if self.video_mode:
+            self.add_image(pos_inputs)
+
+            history = self.get_history()
+            action_history = self.get_action_history()
+
+            all_input_ids = []
+            all_token_type_ids = []
+            all_attention_mask = []
+
+            all_input_ids.append(text_tokens['input_ids'])
+            all_token_type_ids.append(text_tokens['token_type_ids'])
+            all_attention_mask.append(text_tokens['attention_mask'])
+
+            for i in range(len(history)):
+                img_input_ids = history[i]['input_ids']
+                img_token_type_ids = history[i]['token_type_ids']
+                img_attention_mask = history[i]['attention_mask']
+                if i==0:
+                    img_input_ids=img_input_ids[:,:-1]
+                    img_token_type_ids=img_token_type_ids[:,:-1]
+                    img_attention_mask=img_attention_mask[:,:-1]
+
+                if i>0 and i < len(action_history)+1 and self.vision_queue.maxsize > 1:
+                    print("len(action_history):",len(action_history))
+                    act_input_ids = action_history[i-1]
+
+                    act_token_type_ids = torch.zeros_like(act_input_ids)
+                    act_attention_mask = torch.ones_like(act_input_ids)
+
+                    all_input_ids.extend([img_input_ids, act_input_ids])
+                    all_token_type_ids.extend([img_token_type_ids, act_token_type_ids])
+                    all_attention_mask.extend([img_attention_mask, act_attention_mask])
+                else:
+                    all_input_ids.append(img_input_ids)
+                    all_token_type_ids.append(img_token_type_ids)
+                    all_attention_mask.append(img_attention_mask)
+
+            concatenated_input_ids = torch.cat(all_input_ids, dim=1)
+            concatenated_token_type_ids = torch.cat(all_token_type_ids, dim=1)
+            concatenated_attention_mask = torch.cat(all_attention_mask, dim=1)
+
+            final_inputs = pos_inputs.copy()
+            final_inputs['input_ids'] = concatenated_input_ids
+            final_inputs['token_type_ids'] = concatenated_token_type_ids
+            final_inputs['attention_mask'] = concatenated_attention_mask
+        else:
+            final_inputs = pos_inputs
+
+        if self.use_fast:
+            last_token_id = self.tokenizer.pad_token_id - 1
+            allowed_action_token_ids=list(range(last_token_id - self.action_tokenizer.vocab_size + 1, last_token_id + 1)) + [self.eoa_token_id]
+            allowed_image_token_ids = list(range(151854 , 184622))+\
+            [self.img_token_id,self.eof_token_id]+\
+            [16, 9, 15,17, 20]
+
+            mask_schedule = get_mask_chedule("cosine")
+            image_temperature = action_temperature = 1.0
+            seq_len=747+70
+            uncond_input_ids = None
+            mask_token_id=151848
+            top_k=None
+            if (
+                self.remdm_strategy != "none"
+                and mask_token_id in allowed_action_token_ids
+            ):
+                raise ValueError(
+                    "ReMDM clean candidates must exclude the mask token"
+                )
+            input_ids_gen = make_mask(history[0]['input_ids'], mask_token_id,mask_begin=151852,mask_end=151853,new_action_len=70).to(self.device)
+            prefix_input_ids=final_inputs['input_ids'].to(self.device)
+            if self.use_kv_cache and self.use_dllm_cache:
+                kv_cache = prepare_denoise_kv_cache_full(
+                    self.model,
+                    prefix_input_ids,
+                )
+            elif self.use_kv_cache:
+                kv_cache = prepare_denoise_kv_cache(
+                    self.model,
+                    prefix_input_ids,
+                )
+            else:
+                kv_cache = None
+
+            full_prefix_cache = (
+                kv_cache is not None
+                and 'prefix_next_logits' in kv_cache
+            )
+            if kv_cache is not None:
+                self.kv_cache_hits += 1
+                self.kv_cache_prefix_tokens += kv_cache['cached_prefix_input_ids'].shape[1]
+                if full_prefix_cache:
+                    input_ids = input_ids_gen.clone().to(self.device)
+                    kv_attention_mask = _cached_suffix_attention_mask(
+                        self.model,
+                        kv_cache['cached_prefix_input_ids'],
+                        input_ids,
+                    )
+                else:
+                    input_ids = torch.cat(
+                        [kv_cache['bridge_input_ids'], input_ids_gen],
+                        dim=1,
+                    ).to(self.device)
+                    kv_attention_mask = None
+            else:
+                input_ids=torch.cat([prefix_input_ids,input_ids_gen],dim=1).to(self.device)
+                kv_attention_mask = None
+                if self.use_kv_cache:
+                    self.kv_cache_misses += 1
+
+            # Vary the denoise seed across env steps: a fixed seed replays the
+            # same reveal/remask template on every action chunk of the whole
+            # evaluation (the thresholds are state-independent), while
+            # 42 + rollout_step_counter stays reproducible across runs.
+            generator = torch.Generator(device=self.device).manual_seed(
+                42 + self.rollout_step_counter
+            )
+            phase2_total = self.steps - self.image_steps_phase1
+            remdm_step_stats = {'remasked': 0, 'unmasked': 0}
+            dllm_active_phase1 = self.use_dllm_cache_phase1 and full_prefix_cache
+            dllm_active_phase2 = self.use_dllm_cache_phase2 and full_prefix_cache
+            dllm_feature_cache = None
+
+            with torch.no_grad():
+                if torch.cuda.is_available():
+                    torch.cuda.synchronize(self.device)
+                start = time.perf_counter()
+                total_steps=self.steps
+                eoa_index=None
+                for step in range(total_steps):
+                    ratio = 1.0 * (step + 1) / total_steps
+                    image_only = (step < self.image_steps_phase1)
+                    phase2_step = step - self.image_steps_phase1 if not image_only else None
+                    noise_schedule = mask_schedule
+                    if kv_cache is not None:
+                        self.kv_cache_suffix_tokens += input_ids.shape[1]
+
+                    if not image_only and phase2_step == 0:
+                        dllm_feature_cache = None
+                    dllm_active = (
+                        dllm_active_phase1
+                        if image_only
+                        else dllm_active_phase2
+                    )
+                    dllm_phase_step = step if image_only else phase2_step
+                    dllm_refresh = (
+                        dllm_active
+                        and dllm_phase_step % self.dllm_refresh_interval == 0
+                    )
+                    dllm_cached_step = (
+                        dllm_active
+                        and not dllm_refresh
+                        and dllm_feature_cache is not None
+                        and dllm_feature_cache.ready
+                    )
+
+                    if dllm_cached_step:
+                        input_ids, input_ids_gen, temperatures, sampled_ids = denoise_2phase_dllm_cached(
+                            self.model,
+                            input_ids,
+                            input_ids_gen,
+                            dllm_feature_cache,
+                            generator,
+                            ratio,
+                            mask_token_id,
+                            noise_schedule,
+                            seq_len,
+                            image_temperature,
+                            action_temperature,
+                            allowed_action_token_ids,
+                            allowed_image_token_ids,
+                            phase2_step=phase2_step,
+                            phase2_total=phase2_total,
+                            kv_attention_mask=kv_attention_mask,
+                            prefix_next_logits=kv_cache['prefix_next_logits'],
+                            transfer_ratio=self.dllm_transfer_ratio,
+                            image_only=image_only,
+                            action_noise_schedule=self.action_mask_schedule,
+                        )
+                        image_temperature, action_temperature = temperatures
+                        self.dllm_cache_skips += 1
+                        if image_only:
+                            self.dllm_cache_phase1_skips += 1
+                        else:
+                            self.dllm_cache_phase2_skips += 1
+                    else:
+                        def _joint_step():
+                            return denoise_2phase_decoupled(
+                                self.model,
+                                input_ids,
+                                input_ids_gen,
+                                None,
+                                generator,
+                                ratio,
+                                mask_token_id,
+                                noise_schedule,
+                                seq_len,
+                                image_temperature,
+                                action_temperature,
+                                allowed_action_token_ids,
+                                allowed_image_token_ids,
+                                image_only=image_only,
+                                step_info={'step': step, 'total': total_steps},
+                                phase2_step=phase2_step,
+                                phase2_total=phase2_total,
+                                past_key_values=kv_cache['past_key_values'] if kv_cache is not None else None,
+                                cached_prefix_input_ids=kv_cache['cached_prefix_input_ids'] if kv_cache is not None else None,
+                                kv_attention_mask=kv_attention_mask,
+                                prefix_next_logits=kv_cache.get('prefix_next_logits') if kv_cache is not None else None,
+                                action_noise_schedule=self.action_mask_schedule,
+                                remdm_strategy=self.remdm_strategy,
+                                remdm_temperature=self.remdm_temperature,
+                                remdm_loop_k=self.remdm_loop_k,
+                                remdm_loop_tail_freeze=self.remdm_loop_tail_freeze,
+                                remdm_stats=remdm_step_stats,
+                            )
+
+                        if dllm_refresh:
+                            if dllm_feature_cache is None:
+                                dllm_feature_cache = DllmFeatureCache(
+                                    self.model,
+                                    kv_cache['past_key_values'],
+                                    kv_cache['cached_prefix_input_ids'].shape[1],
+                                    seq_len,
+                                )
+                            input_ids, input_ids_gen, temperatures, sampled_ids = (
+                                dllm_feature_cache.capture_refresh(_joint_step)
+                            )
+                            image_temperature, action_temperature = temperatures
+                            self.dllm_cache_refreshes += 1
+                            if image_only:
+                                self.dllm_cache_phase1_refreshes += 1
+                            else:
+                                self.dllm_cache_phase2_refreshes += 1
+                        else:
+                            input_ids, input_ids_gen, temperatures, sampled_ids = _joint_step()
+                            image_temperature, action_temperature = temperatures
+                self.remdm_remasks += int(remdm_step_stats['remasked'])
+                self.remdm_unmasks += int(remdm_step_stats['unmasked'])
+                outputs = sampled_ids
+
+                if torch.cuda.is_available():
+                    torch.cuda.synchronize(self.device)
+                end = time.perf_counter()
+                elapsed = end - start
+
+                speed = (outputs.shape[-1])/elapsed
+                self.inference_time.append(speed)
+
+            eoa_token_index=torch.where(outputs==self.eoa_token_id)[1]
+            if len(eoa_token_index) > 0:
+                orig_outputs = outputs[:, :eoa_token_index[0]+1].clone()
+                outputs = outputs[:, :eoa_token_index[0]+1]
+            else:
+                print("find no eoa")
+                orig_outputs = outputs.clone()
+                outputs = outputs
+
+            boa_index=torch.where(outputs==torch.tensor(self.boa_token_id,dtype=outputs.dtype))
+            eoa_index=torch.where(outputs==torch.tensor(self.eoa_token_id,dtype=outputs.dtype))
+            if self.debug_image:
+                img_index=torch.where(outputs==torch.tensor(self.img_token_id,dtype=outputs.dtype))
+                eof_index=torch.where(outputs==torch.tensor(self.eof_token_id,dtype=outputs.dtype))
+                image_1=outputs[:,img_index[1][0]+1:eof_index[1][0]]-self.bov_token_id
+                image_1=image_1.view(-1, 25,25).cpu()
+                with torch.no_grad():
+                    recon = self.image_tokenizer.decode(image_1)
+                    recon_images = self.image_processor.postprocess(recon)["pixel_values"]
+                for idx, im in enumerate(recon_images):
+                    im.save(f"./log/image_dis/image_dis_{self.count:03d}.jpg")
+                    self.count+=1
+
+            if len(eoa_index[1])>0:
+                outputs=outputs[:,boa_index[1][0]+1:eoa_index[1][0]]
+                orig_outputs=orig_outputs[:,boa_index[1][0]+1:eoa_index[1][0]+1]
+            else:
+                print("find no eoa")
+                outputs=outputs[:,boa_index[1][0]+1:]
+                orig_outputs = torch.cat([outputs, torch.tensor(self.eoa_token_id,dtype=outputs.dtype,device=outputs.device).view(1,1)], dim=1)
+
+            if outputs.shape[-1] > 70:
+                print("outputs:", outputs)
+            last_token_id_tensor = torch.tensor(last_token_id, dtype=outputs.dtype, device=outputs.device)
+            processed_outputs = last_token_id_tensor - outputs
+            action_outputs = self.action_tokenizer.decode(
+                processed_outputs, time_horizon=self.predict_action_frames, action_dim=self.action_dim
+            )
+            action = torch.from_numpy(action_outputs[0])
+
+            if self.video_mode:
+                self.add_action(orig_outputs.detach().cpu())
+
+
+
+        self.rollout_step_counter += 1
+
+        if self.normalize_action:
+            action = self.unnormalize_action(action)
+
+        if action.ndim >= 2:
+            action[..., -1] = torch.where(action[..., -1] > 0, 1, -1)
+        else:
+            action[-1] = 1 if action[-1] > 0 else -1
+
+        if self.use_one_step:
+            action_pred = np.array(action[0].to(torch.float32))
+        else:
+            action_pred = np.array(action.to(torch.float32))
+        return action_pred
+
+def denoise_2phase_decoupled(
+    model,
+    input_ids,
+    input_ids_gen,
+    attention_mask,
+    generator,
+    ratio,
+    mask_token_id,
+    noise_schedule,
+    seq_len=747+70,
+    # temperature=1,
+    image_temperature=1.0,
+    action_temperature=1.0,
+    allowed_action_token_ids=None,
+    allowed_image_token_ids=None,
+    image_only=False,
+    step_info=None,
+    phase2_step=None,
+    phase2_total=None,
+    past_key_values=None,
+    cached_prefix_input_ids=None,
+    kv_attention_mask=None,
+    prefix_next_logits=None,
+    action_noise_schedule=None,
+    remdm_strategy='none',
+    remdm_temperature=1.0,
+    remdm_loop_k=2,
+    remdm_loop_tail_freeze=3,
+    remdm_stats=None,
+):
+    eoa_index=None
+    eoa_index_tuple=torch.where(input_ids_gen==151845)
+    if len(eoa_index_tuple[1])>0:
+        eoa_index=eoa_index_tuple[1][0]
+        if eoa_index < seq_len - 1:
+            input_ids[:,-seq_len+eoa_index+1:]=mask_token_id
+
+    use_kv_cache = past_key_values is not None and cached_prefix_input_ids is not None
+    if use_kv_cache:
+        if kv_attention_mask is None:
+            kv_attention_mask = _cached_suffix_attention_mask(model, cached_prefix_input_ids, input_ids)
+        logits = forward(
+            model,
+            input_ids,
+            attention_mask=kv_attention_mask,
+            past_key_values=past_key_values,
+            use_cache=True,
+        )
+    else:
+        logits = forward(model, input_ids, attention_mask=attention_mask)
+
+    full_prefix_cache = (
+        use_kv_cache
+        and prefix_next_logits is not None
+        and input_ids.shape[1] == seq_len
+    )
+    if full_prefix_cache:
+        prefix_logit = prefix_next_logits.to(
+            device=logits.device,
+            dtype=logits.dtype,
+        )
+        logits = torch.cat(
+            [prefix_logit, logits[:, :seq_len - 1, :]],
+            dim=1,
+        )
+    else:
+        logits = logits[:, -(seq_len + 1):-1, :]
+        # Preserve the original CALVIN baseline numerics when dLLM/full-prefix
+        # caching is not active.
+        logits = logits.float()
+
+    image_len = seq_len - 70
+    action_len = 70
+    if image_only:
+        if allowed_image_token_ids is not None:
+            _restrict_logits_to_allowed_ids_(
+                logits[:,:-70,:],
+                allowed_image_token_ids,
+            )
+    else:
+        if allowed_action_token_ids is not None:
+            _restrict_logits_to_allowed_ids_(
+                logits[:,-70:,:],
+                allowed_action_token_ids,
+            )
+        if allowed_image_token_ids is not None:
+            _restrict_logits_to_allowed_ids_(
+                logits[:,:-70,:],
+                allowed_image_token_ids,
+            )
+        # ReMDM logits tempering is action-only; image sampling keeps the
+        # original numerics (mirrors the LIBERO integration).
+        if remdm_strategy != 'none' and remdm_temperature != 1.0:
+            logits[:, image_len + 1:, :].div_(remdm_temperature)
+
+    probs = logits.softmax(dim=-1)
+    sampled = probs.reshape(-1, logits.size(-1))
+    top_k=None
+    if top_k is not None:
+        topk_probs, topk_indices = torch.topk(sampled, top_k, dim=-1)
+        topk_probs /= topk_probs.sum(dim=-1, keepdim=True)
+        sampled_ids = torch.multinomial(topk_probs, 1, generator=generator)[:, 0]
+        sampled_ids = topk_indices.gather(-1, sampled_ids.view(-1, 1)).view(*logits.shape[:-1])
+    else:
+        sampled_ids = torch.multinomial(sampled, 1, generator=generator)[:, 0].view(*logits.shape[:-1])
+
+    unknown_map = input_ids_gen == mask_token_id
+    sampled_ids = torch.where(unknown_map, sampled_ids, input_ids_gen)
+
+    if image_only:
+        sampled_ids[:, image_len+1:] = mask_token_id
+
+    mask_ratio = noise_schedule(torch.tensor(ratio))
+    selected_probs = torch.gather(probs, -1, sampled_ids.long()[..., None])
+    selected_probs = selected_probs.squeeze(-1)
+    # Model probability of the token each position currently holds (the fresh
+    # candidate at masked positions, the committed token elsewhere).  The loop
+    # remask ranks committed positions by this before selected_probs is
+    # saturated to +max below.
+    clean_candidate_probs = selected_probs
+    selected_probs = torch.where(unknown_map, selected_probs, torch.finfo(selected_probs.dtype).max)
+
+    if image_only:
+        image_mask_len = (image_len * mask_ratio).floor().unsqueeze(0).to(logits.device)
+        image_unknown_num = unknown_map[:, :image_len].sum(dim=-1, keepdim=True)
+        image_mask_len = torch.clamp(image_mask_len, min=torch.zeros_like(image_mask_len), max=image_unknown_num)
+        image_masking = mask_by_random_topk(image_mask_len, selected_probs[:, :image_len], image_temperature, generator=generator)
+        boa_keep = torch.zeros_like(unknown_map[:, image_len:image_len+1])
+        action_masking = torch.ones_like(unknown_map[:, image_len+1:])
+    else:
+        # Phase 2: image and action each denoise via independent mask_by_random_topk.
+        # image_ratio: from 0 to 1 over total_steps (same as before)
+        # action_ratio: from 0 to 1 over phase2 steps (starts at 0 when phase2 begins)
+        image_mask_len = (image_len * mask_ratio).floor().unsqueeze(0).to(logits.device)
+        if phase2_total and phase2_total > 0:
+            action_phase_ratio = (phase2_step + 1) / phase2_total
+        else:
+            action_phase_ratio = 1.0
+        action_schedule = action_noise_schedule if action_noise_schedule is not None else noise_schedule
+        action_mask_ratio = action_schedule(torch.tensor(action_phase_ratio))
+        action_mask_len = (action_len * action_mask_ratio).floor().unsqueeze(0).to(logits.device)
+        action_temperature = action_temperature * (1.0 - action_phase_ratio)
+
+        img_unknown = unknown_map[:, :image_len].sum(dim=-1, keepdim=True)
+        act_unknown = unknown_map[:, image_len+1:].sum(dim=-1, keepdim=True)
+        image_mask_len = torch.clamp(image_mask_len, min=torch.zeros_like(image_mask_len), max=img_unknown)
+        action_mask_len = torch.clamp(action_mask_len, min=torch.zeros_like(action_mask_len), max=act_unknown)
+
+        image_masking = mask_by_random_topk(image_mask_len, selected_probs[:, :image_len], image_temperature, generator=generator)
+        boa_keep = torch.zeros(unknown_map[:, image_len:image_len+1].shape, dtype=torch.bool, device=unknown_map.device)
+        # Clamp action_mask_len to [0, 68] to avoid gather OOB in mask_by_random_topk (max valid index for len=69).
+        action_mask_len = torch.clamp(action_mask_len, max=68)
+        action_masking = mask_by_random_topk(action_mask_len, selected_probs[:, image_len+1:], action_temperature, generator=generator)
+        if remdm_strategy == 'loop':
+            # MaskGIT-style ReMDM loop (paper App. D.4): keep the
+            # confidence-ordered reveal above untouched and remask the k
+            # lowest-confidence already-committed tokens; the absolute
+            # mask-count schedule re-reveals them on later steps.  The
+            # last remdm_loop_tail_freeze steps never remask so every
+            # re-decode still has reveal steps behind it.
+            in_loop_window = (
+                phase2_step is not None
+                and phase2_total
+                and phase2_step < phase2_total - remdm_loop_tail_freeze
+            )
+            if in_loop_window:
+                loop_remask = loop_remask_positions(
+                    input_ids_gen[:, image_len + 1:],
+                    clean_candidate_probs[:, image_len + 1:],
+                    mask_token_id=mask_token_id,
+                    eoa_token_id=151845,
+                    k=remdm_loop_k,
+                )
+                action_masking = action_masking | loop_remask
+                if remdm_stats is not None:
+                    remdm_stats['remasked'] = (
+                        remdm_stats.get('remasked', 0) + loop_remask.sum()
+                    )
+            if remdm_stats is not None:
+                remdm_stats['unmasked'] = (
+                    remdm_stats.get('unmasked', 0)
+                    + (unknown_map[:, image_len + 1:] & ~action_masking).sum()
+                )
+
+    image_temperature = image_temperature * (1.0 - ratio)
+    masking = torch.cat([image_masking, boa_keep, action_masking], dim=1)
+
+    # Note: apply_image_cap is disabled; image denoising proceeds to 100%.
+    # if scheduler is not None:
+    #     scheduler.step(masking, unknown_map, input_ids_gen, image_len, mask_token_id)
+
+    input_ids[:, -seq_len:] = torch.where(masking, mask_token_id, sampled_ids)
+    input_ids_gen = torch.where(masking, mask_token_id, sampled_ids)
+
+    # if step_info is not None:
+    #     new_unknown_map = input_ids_gen == mask_token_id
+    #     n_denoised_image = image_len - new_unknown_map[:, :image_len].sum().item()
+    #     n_denoised_action = 69 - new_unknown_map[:, image_len+1:].sum().item()
+    #     phase = "Phase1" if image_only else "Phase2"
+    #     print(f"  [{phase} Step {step_info['step']+1}/{step_info['total']}] "
+    #             f"image: {n_denoised_image}/{image_len} ({100*n_denoised_image/image_len:.1f}%), "
+    #             f"action: {n_denoised_action}/69 ({100*n_denoised_action/69:.1f}%)")
+
+    return input_ids, input_ids_gen, (image_temperature, action_temperature), sampled_ids
+
+
+
+class DenoiseScheduler:
+    def __init__(
+        self,
+        mode="baseline",
+        image_len=747,
+        action_len=70,
+        image_cap_ratio=0.5,
+    ):
+        self.mode = mode
+        self.image_len = image_len
+        self.action_len = action_len
+        self.image_cap_ratio = image_cap_ratio
+
+    def apply_image_cap(self, masking, unknown_map, input_ids_gen, image_len, mask_token_id):
+        already_revealed = (input_ids_gen[:, :image_len] != mask_token_id).sum(dim=-1)
+        max_reveal = int(self.image_len * self.image_cap_ratio)
+        batch_size = already_revealed.shape[0]
+        for b in range(batch_size):
+            n_revealed = already_revealed[b].item()
+            if n_revealed >= max_reveal:
+                # Cap reached: force all still-unknown image positions to stay masked,
+                # keep already-revealed positions unchanged
+                masking[b, :image_len] = masking[b, :image_len] | unknown_map[b, :image_len]
+
+    def step(self, masking, unknown_map, input_ids_gen, image_len, mask_token_id):
+        if self.mode == "image_cap":
+            self.apply_image_cap(masking, unknown_map, input_ids_gen, image_len, mask_token_id)

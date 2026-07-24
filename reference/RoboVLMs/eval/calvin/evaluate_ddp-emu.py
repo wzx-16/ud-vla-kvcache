@@ -16,6 +16,7 @@
 #         setattr(collections, _name, getattr(_cabc, _name))
 import argparse
 import json
+import math
 import logging
 from pathlib import Path
 import time
@@ -69,6 +70,7 @@ def _disable_pyopengl_shader_validation():
 
 _disable_pyopengl_shader_validation()
 
+import calvin_agent
 from calvin_agent.evaluation.multistep_sequences import get_sequences
 from calvin_agent.evaluation.utils import (
     collect_plan,
@@ -81,6 +83,7 @@ from calvin_agent.evaluation.utils import (
     print_and_save,
 )
 from calvin_env.envs.play_table_env import get_env
+from calvin_env.utils.utils import set_egl_device
 
 from pytorch_lightning import seed_everything
 import torch
@@ -90,7 +93,7 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 # from model_wrapper import CustomModel
 from eval_utils import print_and_save
 from model_wrapper_emu import EmuVLAModel,EmuVLAModel_i_ia,EmuVLAModel_i_aia
-from model_wrapper_emu_dis import EmuVLAModel_i_ia_dis,EmuVLAModel_i_ia_dis_2stage
+from model_wrapper_emu_dis import EmuVLAModel_i_ia_dis,EmuVLAModel_i_ia_dis_2stage,EmuVLAModel_i_ia_dis_2phase_decoupled
 # from model_wrapper_emu_dis_kv import EmuVLAModel_i_ia_dis_kv
 logger = logging.getLogger(__name__)
 
@@ -140,10 +143,34 @@ def _resolve_calvin_validation_path(dataset_path):
         f"Could not find CALVIN validation directory with .hydra/merged_config.yaml under {dataset_path}"
     )
 
+def _resolve_calvin_conf_path(calvin_conf_path=None):
+    if calvin_conf_path is not None:
+        conf_dir = Path(calvin_conf_path).expanduser().resolve()
+    else:
+        conf_dir = Path(calvin_agent.__file__).resolve().parent.parent / "conf"
+
+    required_files = (
+        Path("callbacks/rollout/tasks/new_playtable_tasks.yaml"),
+        Path("annotations/new_playtable_validation.yaml"),
+    )
+    missing_files = [path for path in required_files if not (conf_dir / path).is_file()]
+    if missing_files:
+        missing_list = ", ".join(str(conf_dir / path) for path in missing_files)
+        raise FileNotFoundError(
+            f"CALVIN configuration directory is incomplete: {conf_dir}. "
+            f"Missing: {missing_list}. "
+            "Pass --calvin_conf_path /path/to/calvin_models/conf."
+        )
+
+    return conf_dir
+
 def make_env(dataset_path):
     val_folder = _resolve_calvin_validation_path(dataset_path)
     print(f"[calvin] using validation dataset: {val_folder}", flush=True)
     obs_space = {"rgb_obs": ["rgb_static", "rgb_gripper"], "depth_obs": []}
+    # Pin this rank's PyBullet EGL renderer to its own GPU; the eglRenderer
+    # plugin otherwise defaults to EGL device 0 for every DDP rank.
+    set_egl_device(int(os.environ.get("LOCAL_RANK", 0)))
     return get_env(val_folder, obs_space=obs_space, show_gui=False)
 
 def setup(backend="nccl"):
@@ -165,12 +192,8 @@ def evaluate_policy(
     save_gifs=False,
 ):
     """Run this function to evaluate a model on the CALVIN challenge."""
-    if calvin_conf_path is None:
-        local_conf = Path(__file__).absolute().parents[2] / "calvin/calvin_models/conf"
-        fallback_conf = Path("/root/autodl-tmp/projects/UD-VLA/reference/RoboVLMs/calvin/calvin_models/conf")
-        conf_dir = local_conf if local_conf.exists() else fallback_conf
-    else:
-        conf_dir = Path(calvin_conf_path)
+    conf_dir = _resolve_calvin_conf_path(calvin_conf_path)
+    print(f"[calvin] using model configuration: {conf_dir}", flush=True)
 
     task_cfg = OmegaConf.load(
         conf_dir / "callbacks/rollout/tasks/new_playtable_tasks.yaml"
@@ -538,6 +561,72 @@ def parser_args():
     parser.add_argument("--max_new_tokens", default=747+70, type=int, help="max new tokens")
     parser.add_argument("--dis_i2a", action="store_true")
     parser.add_argument("--dis_i2a_2stage", action="store_true")
+    parser.add_argument("--dis_i2a_2phase_decoupled", action="store_true")
+    parser.add_argument("--image_steps_phase1", default=32, type=int, help="Phase 1 steps (image denoising only)")
+    parser.add_argument("--action_noise_schedule", default="cosine", type=str,
+            help="Mask schedule for the phase-2 action region: cosine|linear|pow{K}|sigmoid|custom. "
+                 "custom reveals ceil(70/T) tokens/step early then one fewer late, sized to the "
+                 "phase-2 step count T = steps - image_steps_phase1 (2/step x30 then 1/step x10 at T=40). "
+                 "pow with K<1 (e.g. pow0.5, pow0.75) front-loads reveals to match FAST's low->high frequency token order.")
+    parser.add_argument(
+        "--remdm_strategy",
+        default="none",
+        choices=["none", "loop"],
+        help=(
+            "Remasking sampler for phase-2 action tokens. 'loop' keeps the "
+            "confidence-ordered MaskGIT reveal and additionally remasks the k "
+            "lowest-confidence committed tokens per step (ReMDM App. D.4 "
+            "MaskGIT-style loop); 'none' preserves the original sampler."
+        ),
+    )
+    parser.add_argument(
+        "--remdm_loop_k",
+        default=2,
+        type=int,
+        help="Committed action tokens remasked per loop step (>= 1).",
+    )
+    parser.add_argument(
+        "--remdm_loop_tail_freeze",
+        default=3,
+        type=int,
+        help=(
+            "Final phase-2 steps that never remask, so every re-decode still "
+            "has reveal steps behind it (>= 1)."
+        ),
+    )
+    parser.add_argument(
+        "--remdm_temperature",
+        default=1.0,
+        type=float,
+        help="Positive logits temperature for phase-2 action candidates.",
+    )
+    parser.add_argument(
+        "--use_dllm_cache",
+        action="store_true",
+        help="Deprecated compatibility alias for --use_dllm_cache_phase2.",
+    )
+    parser.add_argument(
+        "--use_dllm_cache_phase1",
+        action="store_true",
+        help="Enable dLLM feature caching during phase-1 image-only denoising.",
+    )
+    parser.add_argument(
+        "--use_dllm_cache_phase2",
+        action="store_true",
+        help="Enable dLLM feature caching during phase-2 joint denoising.",
+    )
+    parser.add_argument(
+        "--dllm_refresh_interval",
+        default=4,
+        type=int,
+        help="Run a full refresh every N local iterations in each cached phase.",
+    )
+    parser.add_argument(
+        "--dllm_transfer_ratio",
+        default=0.25,
+        type=float,
+        help="Fraction of image rows refreshed by V-verify on cached iterations.",
+    )
     parser.add_argument("--dis_i2a_kv", action="store_true")
     parser.add_argument("--disable_kv_cache", action="store_true")
     parser.add_argument("--action_steps", default=28, type=int, help="action steps")
@@ -545,6 +634,66 @@ def parser_args():
     parser.add_argument("--steps", default=64, type=int, help="image steps")
 
     args = parser.parse_args()
+    dllm_phase1_requested = args.use_dllm_cache_phase1
+    dllm_phase2_requested = (
+        args.use_dllm_cache_phase2
+        or args.use_dllm_cache
+    )
+    dllm_requested = dllm_phase1_requested or dllm_phase2_requested
+    if args.dllm_refresh_interval < 1:
+        parser.error("--dllm_refresh_interval must be at least 1")
+    if not 0.0 <= args.dllm_transfer_ratio <= 1.0:
+        parser.error("--dllm_transfer_ratio must be in [0, 1]")
+    if dllm_requested and not args.dis_i2a_2phase_decoupled:
+        parser.error(
+            "dLLM cache flags require --dis_i2a_2phase_decoupled"
+        )
+    remdm_requested = args.remdm_strategy != "none"
+    if remdm_requested and not args.dis_i2a_2phase_decoupled:
+        parser.error("--remdm_strategy requires --dis_i2a_2phase_decoupled")
+    if remdm_requested and dllm_requested:
+        parser.error(
+            "--remdm_strategy does not support the dLLM feature cache yet"
+        )
+    if remdm_requested and not 0 <= args.image_steps_phase1 < args.steps:
+        parser.error(
+            "--remdm_strategy requires 0 <= --image_steps_phase1 < --steps"
+        )
+    if args.remdm_loop_k < 1:
+        parser.error("--remdm_loop_k must be >= 1")
+    if args.remdm_loop_tail_freeze < 1:
+        parser.error("--remdm_loop_tail_freeze must be >= 1")
+    if not math.isfinite(args.remdm_temperature) or args.remdm_temperature <= 0.0:
+        parser.error("--remdm_temperature must be finite and positive")
+    if (
+        args.dis_i2a_2phase_decoupled
+        and args.action_noise_schedule == "custom"
+        and args.steps <= args.image_steps_phase1
+    ):
+        parser.error(
+            "--action_noise_schedule custom requires --steps > --image_steps_phase1"
+        )
+    if dllm_phase1_requested and not 0 < args.image_steps_phase1 <= args.steps:
+        parser.error(
+            "--use_dllm_cache_phase1 requires "
+            "0 < --image_steps_phase1 <= --steps"
+        )
+    if dllm_phase2_requested and not 0 <= args.image_steps_phase1 < args.steps:
+        parser.error(
+            "--use_dllm_cache_phase2 requires "
+            "0 <= --image_steps_phase1 < --steps"
+        )
+    if args.use_dllm_cache:
+        print(
+            "[dllm-cache] --use_dllm_cache is a compatibility alias for "
+            "--use_dllm_cache_phase2",
+            flush=True,
+        )
+    if dllm_requested and args.disable_kv_cache:
+        print(
+            "[dllm-cache] prefix KV cache is disabled; using the normal uncached path",
+            flush=True,
+        )
     return args
 
 def main():
@@ -593,8 +742,9 @@ def main():
             device=torch.device("cuda"),
             raw_calvin=args.raw_calvin,
             use_jacobi_generate=args.use_jacobi_generate,
-            steps=args.steps
-            )
+            steps=args.steps,
+            use_kv_cache=not args.disable_kv_cache,
+        )
     elif args.dis_i2a_2stage:
         model = EmuVLAModel_i_ia_dis_2stage(  # 先去噪图像(64步)，再去噪动作(28步)
             emu_hub=args.emu_hub,
@@ -608,6 +758,29 @@ def main():
             steps=args.steps,
             use_kv_cache=not args.disable_kv_cache,
             action_tokenizer=args.action_tokenizer,
+        )
+    elif args.dis_i2a_2phase_decoupled:
+        model = EmuVLAModel_i_ia_dis_2phase_decoupled(  # 先去噪图像(image_steps_phase1步)，再同时去噪图像和动作
+            emu_hub=args.emu_hub,
+            vq_hub=args.vq_hub,
+            vision_hub=args.vision_hub,
+            device=torch.device("cuda"),
+            raw_calvin=args.raw_calvin,
+            use_jacobi_generate=args.use_jacobi_generate,
+            steps=args.steps,
+            image_steps_phase1=args.image_steps_phase1,
+            action_noise_schedule=args.action_noise_schedule,
+            remdm_strategy=args.remdm_strategy,
+            remdm_temperature=args.remdm_temperature,
+            remdm_loop_k=args.remdm_loop_k,
+            remdm_loop_tail_freeze=args.remdm_loop_tail_freeze,
+            use_kv_cache=not args.disable_kv_cache,
+            action_tokenizer=args.action_tokenizer,
+            use_dllm_cache=args.use_dllm_cache,
+            use_dllm_cache_phase1=args.use_dllm_cache_phase1,
+            use_dllm_cache_phase2=args.use_dllm_cache_phase2,
+            dllm_refresh_interval=args.dllm_refresh_interval,
+            dllm_transfer_ratio=args.dllm_transfer_ratio,
         )
     else: #iai2a  
         model = EmuVLAModel(
@@ -678,6 +851,53 @@ def main():
             "action_kv_cache_suffix_tokens": int(getattr(model, "action_kv_cache_suffix_tokens", 0)),
         })
         print("KV cache hits/misses:", model.kv_cache_hits, model.kv_cache_misses)
+    if hasattr(model, "use_dllm_cache"):
+        speed_info.update({
+            "use_dllm_cache": bool(model.use_dllm_cache),
+            "use_dllm_cache_phase1": bool(model.use_dllm_cache_phase1),
+            "use_dllm_cache_phase2": bool(model.use_dllm_cache_phase2),
+            "dllm_refresh_interval": int(model.dllm_refresh_interval),
+            "dllm_transfer_ratio": float(model.dllm_transfer_ratio),
+            "dllm_cache_refreshes": int(model.dllm_cache_refreshes),
+            "dllm_cache_skips": int(model.dllm_cache_skips),
+            "dllm_cache_phase1_refreshes": int(
+                model.dllm_cache_phase1_refreshes
+            ),
+            "dllm_cache_phase1_skips": int(model.dllm_cache_phase1_skips),
+            "dllm_cache_phase2_refreshes": int(
+                model.dllm_cache_phase2_refreshes
+            ),
+            "dllm_cache_phase2_skips": int(model.dllm_cache_phase2_skips),
+        })
+        print(
+            "dLLM cache refreshes/skips:",
+            model.dllm_cache_refreshes,
+            model.dllm_cache_skips,
+        )
+        print(
+            "dLLM phase-1 refreshes/skips:",
+            model.dllm_cache_phase1_refreshes,
+            model.dllm_cache_phase1_skips,
+        )
+        print(
+            "dLLM phase-2 refreshes/skips:",
+            model.dllm_cache_phase2_refreshes,
+            model.dllm_cache_phase2_skips,
+        )
+    if hasattr(model, "remdm_strategy"):
+        speed_info.update({
+            "remdm_strategy": str(model.remdm_strategy),
+            "remdm_temperature": float(model.remdm_temperature),
+            "remdm_loop_k": int(model.remdm_loop_k),
+            "remdm_loop_tail_freeze": int(model.remdm_loop_tail_freeze),
+            "remdm_remasks": int(model.remdm_remasks),
+            "remdm_unmasks": int(model.remdm_unmasks),
+        })
+        print(
+            "ReMDM remasks/unmasks:",
+            model.remdm_remasks,
+            model.remdm_unmasks,
+        )
     json.dump(speed_info, open(os.path.join(eval_log_dir, f"speed_info_rank{args.rank}.json"), "w"))
 
 
