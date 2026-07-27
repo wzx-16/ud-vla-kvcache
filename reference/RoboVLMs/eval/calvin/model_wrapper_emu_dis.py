@@ -2281,6 +2281,7 @@ def denoise_2phase_dllm_cached(
     transfer_ratio=0.25,
     image_only=False,
     action_noise_schedule=None,
+    action_argmax=False,
 ):
     """Run one approximate dLLM-cached CALVIN denoise iteration."""
     base = model.model
@@ -2446,6 +2447,10 @@ def denoise_2phase_dllm_cached(
         1,
         generator=generator,
     )[:, 0].view(*logits.shape[:-1])
+    if action_argmax and not image_only:
+        # Greedy action decode; the multinomial above still consumes the same
+        # RNG so image sampling is bit-identical to a non-argmax run.
+        sampled_ids[:, image_len + 1:] = probs[:, image_len + 1:, :].argmax(dim=-1)
 
     unknown_map = input_ids_gen == mask_token_id
     sampled_ids = torch.where(unknown_map, sampled_ids, input_ids_gen)
@@ -2576,6 +2581,8 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled(EmuVLAModel):
         self.remdm_temperature = float(kwargs.get("remdm_temperature", 1.0))
         self.remdm_loop_k = int(kwargs.get("remdm_loop_k", 2))
         self.remdm_loop_tail_freeze = int(kwargs.get("remdm_loop_tail_freeze", 3))
+        self.remdm_loop_start_step = int(kwargs.get("remdm_loop_start_step", 0))
+        self.action_argmax = bool(kwargs.get("action_argmax", False))
         if self.remdm_strategy not in {"none", "loop"}:
             raise ValueError("remdm_strategy must be one of: none, loop")
         if (
@@ -2587,18 +2594,21 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled(EmuVLAModel):
             raise ValueError("remdm_loop_k must be >= 1")
         if self.remdm_loop_tail_freeze < 1:
             raise ValueError("remdm_loop_tail_freeze must be >= 1")
+        if self.remdm_loop_start_step < 0:
+            raise ValueError("remdm_loop_start_step must be >= 0")
         if self.remdm_strategy != "none" and not (
             0 <= self.image_steps_phase1 < self.steps
         ):
             raise ValueError("ReMDM requires at least one phase-2 action step")
         if (
             self.remdm_strategy == "loop"
-            and self.remdm_loop_tail_freeze >= self.steps - self.image_steps_phase1
+            and self.remdm_loop_start_step
+            >= self.steps - self.image_steps_phase1 - self.remdm_loop_tail_freeze
         ):
             print(
-                "[remdm] WARNING: remdm_loop_tail_freeze >= phase-2 steps; "
-                "the loop window is empty and sampling degrades to the "
-                "baseline sampler"
+                "[remdm] WARNING: remdm_loop_start_step >= phase-2 steps - "
+                "remdm_loop_tail_freeze; the loop window is empty and "
+                "sampling degrades to the baseline sampler"
             )
         self.remdm_remasks = 0
         self.remdm_unmasks = 0
@@ -2668,6 +2678,8 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled(EmuVLAModel):
         print("remdm_temperature:",self.remdm_temperature)
         print("remdm_loop_k:",self.remdm_loop_k)
         print("remdm_loop_tail_freeze:",self.remdm_loop_tail_freeze)
+        print("remdm_loop_start_step:",self.remdm_loop_start_step)
+        print("action_argmax:",self.action_argmax)
         print("use_kv_cache:",self.use_kv_cache)
         print("use_dllm_cache:",self.use_dllm_cache)
         print("use_dllm_cache_phase1:",self.use_dllm_cache_phase1)
@@ -2882,6 +2894,7 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled(EmuVLAModel):
                             transfer_ratio=self.dllm_transfer_ratio,
                             image_only=image_only,
                             action_noise_schedule=self.action_mask_schedule,
+                            action_argmax=self.action_argmax,
                         )
                         image_temperature, action_temperature = temperatures
                         self.dllm_cache_skips += 1
@@ -2918,7 +2931,9 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled(EmuVLAModel):
                                 remdm_temperature=self.remdm_temperature,
                                 remdm_loop_k=self.remdm_loop_k,
                                 remdm_loop_tail_freeze=self.remdm_loop_tail_freeze,
+                                remdm_loop_start_step=self.remdm_loop_start_step,
                                 remdm_stats=remdm_step_stats,
+                                action_argmax=self.action_argmax,
                             )
 
                         if dllm_refresh:
@@ -3042,7 +3057,9 @@ def denoise_2phase_decoupled(
     remdm_temperature=1.0,
     remdm_loop_k=2,
     remdm_loop_tail_freeze=3,
+    remdm_loop_start_step=0,
     remdm_stats=None,
+    action_argmax=False,
 ):
     eoa_index=None
     eoa_index_tuple=torch.where(input_ids_gen==151845)
@@ -3119,6 +3136,10 @@ def denoise_2phase_decoupled(
         sampled_ids = topk_indices.gather(-1, sampled_ids.view(-1, 1)).view(*logits.shape[:-1])
     else:
         sampled_ids = torch.multinomial(sampled, 1, generator=generator)[:, 0].view(*logits.shape[:-1])
+    if action_argmax and not image_only:
+        # Greedy action decode; the multinomial above still consumes the same
+        # RNG so image sampling is bit-identical to a non-argmax run.
+        sampled_ids[:, image_len + 1:] = probs[:, image_len + 1:, :].argmax(dim=-1)
 
     unknown_map = input_ids_gen == mask_token_id
     sampled_ids = torch.where(unknown_map, sampled_ids, input_ids_gen)
@@ -3172,11 +3193,15 @@ def denoise_2phase_decoupled(
             # confidence-ordered reveal above untouched and remask the k
             # lowest-confidence already-committed tokens; the absolute
             # mask-count schedule re-reveals them on later steps.  The
-            # last remdm_loop_tail_freeze steps never remask so every
-            # re-decode still has reveal steps behind it.
+            # loop window is [remdm_loop_start_step, phase2_total -
+            # remdm_loop_tail_freeze): a delayed start lets the reveal
+            # schedule commit an undisturbed backbone first, and the
+            # final steps never remask so every re-decode still has
+            # reveal steps behind it.
             in_loop_window = (
                 phase2_step is not None
                 and phase2_total
+                and remdm_loop_start_step <= phase2_step
                 and phase2_step < phase2_total - remdm_loop_tail_freeze
             )
             if in_loop_window:

@@ -1735,10 +1735,16 @@ def _sample_logits_in_chunks(logits, generator=None, chunk_size=64):
         del probs
     return torch.cat(sampled_chunks, dim=1), torch.cat(selected_prob_chunks, dim=1)
 
-def _sample_logits_reference(logits, generator=None):
+def _sample_logits_reference(logits, generator=None, argmax_from=None):
     probs = logits.softmax(dim=-1)
     sampled = probs.reshape(-1, logits.size(-1))
     sampled_ids = torch.multinomial(sampled, 1, generator=generator)[:, 0].view(*logits.shape[:-1])
+    if argmax_from is not None:
+        # Greedy decode from this position on. The multinomial above still
+        # runs over the full sequence so the RNG stream (and therefore the
+        # sampling of every position before argmax_from) is bit-identical to
+        # a run without argmax.
+        sampled_ids[:, argmax_from:] = probs[:, argmax_from:, :].argmax(dim=-1)
     return sampled_ids, probs
 
 def _restrict_logits_to_allowed_ids_(logits, allowed_token_ids):
@@ -1829,6 +1835,8 @@ def denoise_2phase_decoupled_capped(
     remdm_stats=None,
     remdm_loop_k=2,
     remdm_loop_tail_freeze=3,
+    remdm_loop_start_step=0,
+    action_argmax=False,
 ):
     use_kv_cache = past_key_values is not None and cached_prefix_input_ids is not None
     image_len = seq_len - 70
@@ -1945,7 +1953,11 @@ def denoise_2phase_decoupled_capped(
             logits[:, image_len + 1:, :].div_(remdm_temperature)
 
         #sampled_ids, selected_probs = _sample_logits_in_chunks(logits, generator=generator)
-        sampled_ids, probs = _sample_logits_reference(logits, generator=generator)
+        sampled_ids, probs = _sample_logits_reference(
+            logits,
+            generator=generator,
+            argmax_from=(image_len + 1) if action_argmax else None,
+        )
 
         unknown_map = input_ids_gen == mask_token_id
         sampled_ids = torch.where(unknown_map, sampled_ids, input_ids_gen)
@@ -1991,11 +2003,15 @@ def denoise_2phase_decoupled_capped(
                 # confidence-ordered reveal above untouched and remask the k
                 # lowest-confidence already-committed tokens; the absolute
                 # mask-count schedule re-reveals them on later steps.  The
-                # last remdm_loop_tail_freeze steps never remask so every
-                # re-decode still has reveal steps behind it.
+                # loop window is [remdm_loop_start_step, phase2_total -
+                # remdm_loop_tail_freeze): a delayed start lets the reveal
+                # schedule commit an undisturbed backbone first, and the
+                # final steps never remask so every re-decode still has
+                # reveal steps behind it.
                 in_loop_window = (
                     phase2_step is not None
                     and phase2_total
+                    and remdm_loop_start_step <= phase2_step
                     and phase2_step < phase2_total - remdm_loop_tail_freeze
                 )
                 if in_loop_window:
@@ -2171,6 +2187,7 @@ def denoise_2phase_dllm_cached(
     transfer_ratio=0.25,
     action_noise_schedule=None,
     image_only=False,
+    action_argmax=False,
 ):
     """Run one approximate dLLM-cached two-phase denoise iteration.
 
@@ -2344,6 +2361,7 @@ def denoise_2phase_dllm_cached(
         sampled_ids, probs = _sample_logits_reference(
             logits,
             generator=generator,
+            argmax_from=(image_len + 1) if action_argmax else None,
         )
         sampled_ids = torch.where(unknown_map, sampled_ids, input_ids_gen)
         selected_probs = torch.gather(
@@ -2454,18 +2472,23 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled_capped(EmuVLAModel):
             raise ValueError('remdm_eta must be in [0, 1]')
         self.remdm_loop_k = int(kwargs.get('remdm_loop_k', 2))
         self.remdm_loop_tail_freeze = int(kwargs.get('remdm_loop_tail_freeze', 3))
+        self.remdm_loop_start_step = int(kwargs.get('remdm_loop_start_step', 0))
+        self.action_argmax = bool(kwargs.get('action_argmax', False))
         if self.remdm_loop_k < 1:
             raise ValueError('remdm_loop_k must be >= 1')
         if self.remdm_loop_tail_freeze < 1:
             raise ValueError('remdm_loop_tail_freeze must be >= 1')
+        if self.remdm_loop_start_step < 0:
+            raise ValueError('remdm_loop_start_step must be >= 0')
         if (
             self.remdm_strategy == 'loop'
-            and self.remdm_loop_tail_freeze >= self.steps - self.image_steps_phase1
+            and self.remdm_loop_start_step
+            >= self.steps - self.image_steps_phase1 - self.remdm_loop_tail_freeze
         ):
             print(
-                '[remdm] WARNING: remdm_loop_tail_freeze >= phase-2 steps; '
-                'the loop window is empty and sampling degrades to the '
-                'baseline sampler'
+                '[remdm] WARNING: remdm_loop_start_step >= phase-2 steps - '
+                'remdm_loop_tail_freeze; the loop window is empty and '
+                'sampling degrades to the baseline sampler'
             )
         if (
             not math.isfinite(self.remdm_temperature)
@@ -2553,6 +2576,8 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled_capped(EmuVLAModel):
         print('remdm_temperature:', self.remdm_temperature)
         print('remdm_loop_k:', self.remdm_loop_k)
         print('remdm_loop_tail_freeze:', self.remdm_loop_tail_freeze)
+        print('remdm_loop_start_step:', self.remdm_loop_start_step)
+        print('action_argmax:', self.action_argmax)
         print('debug_image:', self.debug_image)
         print('use_kv_cache:', self.use_kv_cache)
         print('remove_action_tail:', self.remove_action_tail)
@@ -2718,6 +2743,7 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled_capped(EmuVLAModel):
         allowed_action_token_ids = list(range(last_token_id - self.action_tokenizer.vocab_size + 1, last_token_id + 1)) + [self.eoa_token_id]
         allowed_image_token_ids = list(range(151854, 184622)) + [self.img_token_id, self.eof_token_id] + [16, 9, 15, 17, 20]
         mask_schedule = get_mask_chedule('cosine')
+        #mask_schedule = get_mask_chedule('linear')
         action_mask_schedule = get_mask_chedule(self.action_noise_schedule)
         temperature = 1
         seq_len = 747 + 70
@@ -2828,6 +2854,7 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled_capped(EmuVLAModel):
                         transfer_ratio=self.dllm_transfer_ratio,
                         action_noise_schedule=action_mask_schedule,
                         image_only=image_only,
+                        action_argmax=self.action_argmax,
                     )
                     self.dllm_cache_skips += 1
                     if image_only:
@@ -2873,6 +2900,8 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled_capped(EmuVLAModel):
                             remdm_stats=remdm_step_stats,
                             remdm_loop_k=self.remdm_loop_k,
                             remdm_loop_tail_freeze=self.remdm_loop_tail_freeze,
+                            remdm_loop_start_step=self.remdm_loop_start_step,
+                            action_argmax=self.action_argmax,
                         )
 
                     if dllm_refresh:

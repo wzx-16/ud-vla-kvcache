@@ -595,10 +595,33 @@ def parser_args():
         ),
     )
     parser.add_argument(
+        "--remdm_loop_start_step",
+        default=0,
+        type=int,
+        help=(
+            "First phase-2 step at which loop remasking may occur, so the "
+            "reveal schedule commits an undisturbed backbone first. The loop "
+            "window is [start_step, phase2_steps - tail_freeze); 0 preserves "
+            "the previous behavior."
+        ),
+    )
+    parser.add_argument(
         "--remdm_temperature",
         default=1.0,
         type=float,
         help="Positive logits temperature for phase-2 action candidates.",
+    )
+    parser.add_argument(
+        "--action_argmax",
+        action="store_true",
+        help=(
+            "Greedy (argmax) decoding for phase-2 action tokens instead of "
+            "multinomial sampling. Image sampling and the RNG stream are "
+            "unchanged. Works with any --remdm_strategy; with it enabled, "
+            "--remdm_temperature no longer changes which tokens are sampled "
+            "(it still shapes the confidence used for reveal ordering and "
+            "loop remasking)."
+        ),
     )
     parser.add_argument(
         "--use_dllm_cache",
@@ -651,6 +674,8 @@ def parser_args():
     remdm_requested = args.remdm_strategy != "none"
     if remdm_requested and not args.dis_i2a_2phase_decoupled:
         parser.error("--remdm_strategy requires --dis_i2a_2phase_decoupled")
+    if args.action_argmax and not args.dis_i2a_2phase_decoupled:
+        parser.error("--action_argmax requires --dis_i2a_2phase_decoupled")
     if remdm_requested and dllm_requested:
         parser.error(
             "--remdm_strategy does not support the dLLM feature cache yet"
@@ -663,6 +688,8 @@ def parser_args():
         parser.error("--remdm_loop_k must be >= 1")
     if args.remdm_loop_tail_freeze < 1:
         parser.error("--remdm_loop_tail_freeze must be >= 1")
+    if args.remdm_loop_start_step < 0:
+        parser.error("--remdm_loop_start_step must be >= 0")
     if not math.isfinite(args.remdm_temperature) or args.remdm_temperature <= 0.0:
         parser.error("--remdm_temperature must be finite and positive")
     if (
@@ -774,6 +801,8 @@ def main():
             remdm_temperature=args.remdm_temperature,
             remdm_loop_k=args.remdm_loop_k,
             remdm_loop_tail_freeze=args.remdm_loop_tail_freeze,
+            remdm_loop_start_step=args.remdm_loop_start_step,
+            action_argmax=args.action_argmax,
             use_kv_cache=not args.disable_kv_cache,
             action_tokenizer=args.action_tokenizer,
             use_dllm_cache=args.use_dllm_cache,
@@ -890,6 +919,8 @@ def main():
             "remdm_temperature": float(model.remdm_temperature),
             "remdm_loop_k": int(model.remdm_loop_k),
             "remdm_loop_tail_freeze": int(model.remdm_loop_tail_freeze),
+            "remdm_loop_start_step": int(model.remdm_loop_start_step),
+            "action_argmax": bool(model.action_argmax),
             "remdm_remasks": int(model.remdm_remasks),
             "remdm_unmasks": int(model.remdm_unmasks),
         })
