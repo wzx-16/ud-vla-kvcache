@@ -624,6 +624,37 @@ def parser_args():
         ),
     )
     parser.add_argument(
+        "--smc_particles",
+        default=1,
+        type=int,
+        help=(
+            "Self-rewarding SMC particles for phase-2 action denoising "
+            "(arXiv:2602.01849). 1 disables particle sampling; N>1 forks the "
+            "phase-1 result into N parallel trajectories, weights each by "
+            "the accumulated log confidence of its committed action tokens, "
+            "resamples ancestors when ESS collapses, and executes the "
+            "max-weight particle's actions. Paper default is 4."
+        ),
+    )
+    parser.add_argument(
+        "--smc_resample_threshold",
+        default=0.5,
+        type=float,
+        help=(
+            "Adaptive-resampling trigger: resample ancestors when "
+            "ESS < threshold * particles. In (0, 1]; 0.5 follows the paper."
+        ),
+    )
+    parser.add_argument(
+        "--smc_action_temperature",
+        default=1.0,
+        type=float,
+        help=(
+            "Positive logits temperature for phase-2 action candidates when "
+            "SMC is active (applied independently of --remdm_temperature)."
+        ),
+    )
+    parser.add_argument(
         "--use_dllm_cache",
         action="store_true",
         help="Deprecated compatibility alias for --use_dllm_cache_phase2.",
@@ -692,6 +723,26 @@ def parser_args():
         parser.error("--remdm_loop_start_step must be >= 0")
     if not math.isfinite(args.remdm_temperature) or args.remdm_temperature <= 0.0:
         parser.error("--remdm_temperature must be finite and positive")
+    if args.smc_particles < 1:
+        parser.error("--smc_particles must be >= 1")
+    smc_requested = args.smc_particles > 1
+    if smc_requested and not args.dis_i2a_2phase_decoupled:
+        parser.error("--smc_particles > 1 requires --dis_i2a_2phase_decoupled")
+    if smc_requested and dllm_requested:
+        parser.error(
+            "--smc_particles > 1 does not support the dLLM feature cache yet"
+        )
+    if smc_requested and not 0 <= args.image_steps_phase1 < args.steps:
+        parser.error(
+            "--smc_particles > 1 requires 0 <= --image_steps_phase1 < --steps"
+        )
+    if not 0.0 < args.smc_resample_threshold <= 1.0:
+        parser.error("--smc_resample_threshold must be in (0, 1]")
+    if (
+        not math.isfinite(args.smc_action_temperature)
+        or args.smc_action_temperature <= 0.0
+    ):
+        parser.error("--smc_action_temperature must be finite and positive")
     if (
         args.dis_i2a_2phase_decoupled
         and args.action_noise_schedule == "custom"
@@ -803,6 +854,9 @@ def main():
             remdm_loop_tail_freeze=args.remdm_loop_tail_freeze,
             remdm_loop_start_step=args.remdm_loop_start_step,
             action_argmax=args.action_argmax,
+            smc_particles=args.smc_particles,
+            smc_resample_threshold=args.smc_resample_threshold,
+            smc_action_temperature=args.smc_action_temperature,
             use_kv_cache=not args.disable_kv_cache,
             action_tokenizer=args.action_tokenizer,
             use_dllm_cache=args.use_dllm_cache,
@@ -928,6 +982,19 @@ def main():
             "ReMDM remasks/unmasks:",
             model.remdm_remasks,
             model.remdm_unmasks,
+        )
+    if hasattr(model, "smc_particles"):
+        speed_info.update({
+            "smc_particles": int(model.smc_particles),
+            "smc_resample_threshold": float(model.smc_resample_threshold),
+            "smc_action_temperature": float(model.smc_action_temperature),
+            "smc_resamples": int(model.smc_resamples),
+            "smc_phase2_steps": int(model.smc_phase2_steps),
+        })
+        print(
+            "SMC resamples/phase-2 steps:",
+            model.smc_resamples,
+            model.smc_phase2_steps,
         )
     json.dump(speed_info, open(os.path.join(eval_log_dir, f"speed_info_rank{args.rank}.json"), "w"))
 
