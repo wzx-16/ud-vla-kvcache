@@ -655,6 +655,27 @@ def parser_args():
         ),
     )
     parser.add_argument(
+        "--smc_resample_interval",
+        default=1,
+        type=int,
+        help=(
+            "Check the ESS resampling trigger only every K phase-2 steps. "
+            "1 checks every step; larger values approximate the paper's "
+            "per-block cadence and preserve particle diversity when few "
+            "action tokens commit per step."
+        ),
+    )
+    parser.add_argument(
+        "--offload_vision_tokenizer",
+        action="store_true",
+        help=(
+            "Park the vision tokenizer on CPU between the per-step image "
+            "encode and the next env step (auto-enabled when "
+            "--smc_particles > 1). Saves ~0.6 GB during denoising at the "
+            "cost of one CPU<->GPU transfer per env step."
+        ),
+    )
+    parser.add_argument(
         "--use_dllm_cache",
         action="store_true",
         help="Deprecated compatibility alias for --use_dllm_cache_phase2.",
@@ -738,6 +759,8 @@ def parser_args():
         )
     if not 0.0 < args.smc_resample_threshold <= 1.0:
         parser.error("--smc_resample_threshold must be in (0, 1]")
+    if args.smc_resample_interval < 1:
+        parser.error("--smc_resample_interval must be >= 1")
     if (
         not math.isfinite(args.smc_action_temperature)
         or args.smc_action_temperature <= 0.0
@@ -857,6 +880,8 @@ def main():
             smc_particles=args.smc_particles,
             smc_resample_threshold=args.smc_resample_threshold,
             smc_action_temperature=args.smc_action_temperature,
+            smc_resample_interval=args.smc_resample_interval,
+            offload_vision_tokenizer=args.offload_vision_tokenizer,
             use_kv_cache=not args.disable_kv_cache,
             action_tokenizer=args.action_tokenizer,
             use_dllm_cache=args.use_dllm_cache,
@@ -988,6 +1013,7 @@ def main():
             "smc_particles": int(model.smc_particles),
             "smc_resample_threshold": float(model.smc_resample_threshold),
             "smc_action_temperature": float(model.smc_action_temperature),
+            "smc_resample_interval": int(model.smc_resample_interval),
             "smc_resamples": int(model.smc_resamples),
             "smc_phase2_steps": int(model.smc_phase2_steps),
         })

@@ -455,6 +455,48 @@ def parser_args():
         ),
     )
     parser.add_argument(
+        "--smc_particles",
+        default=1,
+        type=int,
+        help=(
+            "Self-rewarding SMC particles for phase-2 action denoising "
+            "(arXiv:2602.01849). 1 disables particle sampling; N>1 forks the "
+            "phase-1 result into N parallel trajectories, weights each by "
+            "the accumulated log confidence of its committed action tokens, "
+            "resamples ancestors when ESS collapses, and executes the "
+            "max-weight particle's actions. Paper default is 4."
+        ),
+    )
+    parser.add_argument(
+        "--smc_resample_threshold",
+        default=0.5,
+        type=float,
+        help=(
+            "Adaptive-resampling trigger: resample ancestors when "
+            "ESS < threshold * particles. In (0, 1]; 0.5 follows the paper."
+        ),
+    )
+    parser.add_argument(
+        "--smc_action_temperature",
+        default=1.0,
+        type=float,
+        help=(
+            "Positive logits temperature for phase-2 action candidates when "
+            "SMC is active (applied independently of --remdm_temperature)."
+        ),
+    )
+    parser.add_argument(
+        "--smc_resample_interval",
+        default=1,
+        type=int,
+        help=(
+            "Check the ESS resampling trigger only every K phase-2 steps. "
+            "1 checks every step; larger values approximate the paper's "
+            "per-block cadence and preserve particle diversity when few "
+            "action tokens commit per step."
+        ),
+    )
+    parser.add_argument(
         "--use_dllm_cache",
         action="store_true",
         help="Deprecated compatibility alias for --use_dllm_cache_phase2.",
@@ -526,6 +568,38 @@ def parser_args():
         parser.error(
             "ReMDM requires 0 <= --image_steps_phase1 < --steps"
         )
+    if args.smc_particles < 1:
+        parser.error("--smc_particles must be >= 1")
+    smc_requested = args.smc_particles > 1
+    if smc_requested and not args.dis_i2a_2phase_decoupled_capped:
+        parser.error(
+            "--smc_particles > 1 requires --dis_i2a_2phase_decoupled_capped"
+        )
+    if smc_requested and dllm_requested:
+        parser.error(
+            "--smc_particles > 1 does not support the dLLM feature cache yet"
+        )
+    if smc_requested and args.remdm_strategy not in ("none", "loop"):
+        parser.error(
+            "--smc_particles > 1 supports --remdm_strategy none or loop only"
+        )
+    if smc_requested and args.use_vote_ensemble:
+        parser.error(
+            "--smc_particles > 1 and --use_vote_ensemble are mutually exclusive"
+        )
+    if smc_requested and not 0 <= args.image_steps_phase1 < args.steps:
+        parser.error(
+            "--smc_particles > 1 requires 0 <= --image_steps_phase1 < --steps"
+        )
+    if not 0.0 < args.smc_resample_threshold <= 1.0:
+        parser.error("--smc_resample_threshold must be in (0, 1]")
+    if args.smc_resample_interval < 1:
+        parser.error("--smc_resample_interval must be >= 1")
+    if (
+        not math.isfinite(args.smc_action_temperature)
+        or args.smc_action_temperature <= 0.0
+    ):
+        parser.error("--smc_action_temperature must be finite and positive")
     if dllm_phase1_requested and not 0 < args.image_steps_phase1 <= args.steps:
         parser.error(
             "--use_dllm_cache_phase1 requires "
@@ -612,6 +686,10 @@ def main():
             remdm_loop_tail_freeze=args.remdm_loop_tail_freeze,
             remdm_loop_start_step=args.remdm_loop_start_step,
             action_argmax=args.action_argmax,
+            smc_particles=args.smc_particles,
+            smc_resample_threshold=args.smc_resample_threshold,
+            smc_action_temperature=args.smc_action_temperature,
+            smc_resample_interval=args.smc_resample_interval,
             debug_image=args.debug_image,
             use_vote_ensemble=args.use_vote_ensemble,
             ensemble_mode=args.ensemble_mode,
@@ -699,6 +777,27 @@ def main():
                 int(value) for value in remdm_counts.cpu().tolist()
             ]
 
+    smc_resamples = None
+    smc_phase2_steps = None
+    if hasattr(model, "smc_particles"):
+        smc_resamples = int(model.smc_resamples)
+        smc_phase2_steps = int(model.smc_phase2_steps)
+        if ddp_initialized and metrics_world_size > 1:
+            collective_device = (
+                torch.device("cuda", torch.cuda.current_device())
+                if str(dist.get_backend()).lower() == "nccl"
+                else torch.device("cpu")
+            )
+            smc_counts = torch.tensor(
+                [smc_resamples, smc_phase2_steps],
+                dtype=torch.long,
+                device=collective_device,
+            )
+            dist.all_reduce(smc_counts, op=dist.ReduceOp.SUM)
+            smc_resamples, smc_phase2_steps = [
+                int(value) for value in smc_counts.cpu().tolist()
+            ]
+
     if metrics_rank == 0:
         if inference_time:
             speed_mean = float(np.mean(inference_time))
@@ -745,6 +844,20 @@ def main():
                 "remdm_remasks": remdm_remasks,
                 "remdm_unmasks": remdm_unmasks,
             })
+        if hasattr(model, "smc_particles"):
+            speed_info.update({
+                "smc_particles": int(model.smc_particles),
+                "smc_resample_threshold": float(model.smc_resample_threshold),
+                "smc_action_temperature": float(model.smc_action_temperature),
+                "smc_resample_interval": int(model.smc_resample_interval),
+                "smc_resamples": smc_resamples,
+                "smc_phase2_steps": smc_phase2_steps,
+            })
+            print(
+                "SMC resamples/phase-2 steps:",
+                smc_resamples,
+                smc_phase2_steps,
+            )
         if hasattr(model, "kv_cache_hits"):
             speed_info.update({
                 "use_kv_cache": bool(getattr(model, "use_kv_cache", False)),

@@ -30,6 +30,15 @@ except ImportError:
     # The LIBERO entry points also load this file as a top-level module.
     from remdm_sampler import loop_remask_positions, remdm_step
 
+# Self-rewarding SMC particle bookkeeping (arXiv:2602.01849), shared with the
+# CALVIN evaluation.
+sys.path.append(str(Path(__file__).absolute().parents[1] / "calvin"))
+from smc_sampler import (
+    smc_commit_log_prob,
+    smc_effective_sample_size,
+    smc_resample_indices,
+)
+
 import time
 import logging
 import matplotlib.pyplot as plt
@@ -1273,6 +1282,37 @@ def prepare_denoise_kv_cache_full(model, prefix_input_ids):
         'prefix_next_logits': outputs['logits'][:, -1:, :].detach(),
     }
 
+def _expand_kv_cache_batch(kv_cache, num_particles):
+    """Broadcast a batch-1 denoise KV cache to N particle rows.
+
+    The prefix keys/values are read-only during suffix denoising (the model
+    concatenates fresh suffix KV onto copies each forward), so batch-dim
+    ``expand`` views share the underlying storage across particles.
+    """
+    if kv_cache is None or num_particles <= 1:
+        return kv_cache
+    expanded = dict(kv_cache)
+    past = kv_cache['past_key_values']
+    if hasattr(past, 'to_legacy_cache'):
+        past = past.to_legacy_cache()
+    new_past = []
+    for layer in past:
+        key, value = layer[0], layer[1]
+        rest = tuple(layer[2:]) if len(layer) > 2 else ()
+        new_past.append(
+            (
+                key.expand(num_particles, *key.shape[1:]),
+                value.expand(num_particles, *value.shape[1:]),
+            )
+            + rest
+        )
+    expanded['past_key_values'] = tuple(new_past)
+    for name in ('cached_prefix_input_ids', 'bridge_input_ids', 'prefix_next_logits'):
+        tensor = expanded.get(name)
+        if tensor is not None:
+            expanded[name] = tensor.expand(num_particles, *tensor.shape[1:])
+    return expanded
+
 def _trim_past_key_values(past_key_values, trim_tokens):
     if trim_tokens <= 0:
         return past_key_values
@@ -1836,20 +1876,24 @@ def denoise_2phase_decoupled_capped(
     remdm_loop_k=2,
     remdm_loop_tail_freeze=3,
     remdm_loop_start_step=0,
+    smc_stats=None,
+    smc_action_temperature=1.0,
     action_argmax=False,
 ):
     use_kv_cache = past_key_values is not None and cached_prefix_input_ids is not None
     image_len = seq_len - 70
     action_len = 70
     remdm_action_ids = None
-    eoa_index_tuple = torch.where(input_ids_gen == 151845)
-    if len(eoa_index_tuple[1]) > 0:
-        eoa_index = eoa_index_tuple[1][0]
-        #input_ids_gen[:, eoa_index + 1:] = mask_token_id
-        if use_kv_cache:
-            input_ids[:, eoa_index + 1:] = mask_token_id
-        else:
-            input_ids[:, -seq_len + eoa_index + 1:] = mask_token_id
+    # Per-row EOA scan so batched SMC particles never mask each other's tails
+    # (single-row behavior is unchanged).
+    eoa_rows, eoa_cols = torch.where(input_ids_gen == 151845)
+    if eoa_rows.numel() > 0:
+        for row in torch.unique(eoa_rows):
+            row_eoa_index = eoa_cols[eoa_rows == row][0]
+            if use_kv_cache:
+                input_ids[row, row_eoa_index + 1:] = mask_token_id
+            else:
+                input_ids[row, -seq_len + row_eoa_index + 1:] = mask_token_id
 
     if image_only:
         if use_kv_cache:
@@ -1951,6 +1995,10 @@ def denoise_2phase_decoupled_capped(
         # identical to the original two-phase MaskGIT path.
         if remdm_strategy != 'none' and remdm_temperature != 1.0:
             logits[:, image_len + 1:, :].div_(remdm_temperature)
+        # SMC action tempering is likewise action-only and independent of the
+        # ReMDM flag, so SMC-only runs can still control sampling sharpness.
+        if smc_stats is not None and smc_action_temperature != 1.0:
+            logits[:, image_len + 1:, :].div_(smc_action_temperature)
 
         #sampled_ids, selected_probs = _sample_logits_in_chunks(logits, generator=generator)
         sampled_ids, probs = _sample_logits_reference(
@@ -2078,6 +2126,33 @@ def denoise_2phase_decoupled_capped(
                     remdm_stats.get('unmasked', 0) + remdm_output.num_unmasked
                 )
             action_masking = remdm_action_ids.eq(mask_token_id)
+        if smc_stats is not None:
+            # SR-SMC incremental weight (paper Eq. 13): log confidence of the
+            # action tokens committed this step, i.e. positions that were
+            # masked and leave this step unmasked.  Positions beyond a row's
+            # first committed EOA never reach the FAST decoder and the model
+            # is usually very confident on that filler, so counting them
+            # would bias resampling toward early-EOA particles; exclude them.
+            act_committed = ~action_masking
+            act_ids = sampled_ids[:, image_len + 1:]
+            act_positions = torch.arange(
+                act_ids.shape[1], device=act_ids.device
+            ).unsqueeze(0)
+            eoa_committed = (act_ids == 151845) & act_committed
+            first_eoa = torch.where(
+                eoa_committed,
+                act_positions,
+                torch.full_like(act_positions, act_ids.shape[1]),
+            ).min(dim=-1).values
+            executed_span = act_positions <= first_eoa.unsqueeze(-1)
+            newly_committed = (
+                unknown_map[:, image_len + 1:] & act_committed & executed_span
+            )
+            smc_stats['action_commit_logprob'] = smc_commit_log_prob(
+                newly_committed,
+                clean_candidate_probs[:, image_len + 1:],
+            )
+            smc_stats['action_commit_count'] = newly_committed.sum(dim=-1)
 
     masking = torch.cat([image_masking, boa_keep, action_masking], dim=1)
     if scheduler is not None:
@@ -2551,6 +2626,57 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled_capped(EmuVLAModel):
         self.use_vote_ensemble = kwargs.get('use_vote_ensemble', use_vote_ensemble)
         self.ensemble_mode = kwargs.get('ensemble_mode', 'lasthalf_maxgap')
         self.ensemble_topk = kwargs.get('ensemble_topk', 5)
+        # Self-rewarding SMC (arXiv:2602.01849) over phase-2 action denoising:
+        # N particles explore reveal trajectories in parallel, weighted by the
+        # accumulated confidence of their committed action tokens.
+        self.smc_particles = int(kwargs.get('smc_particles', 1))
+        self.smc_resample_threshold = float(
+            kwargs.get('smc_resample_threshold', 0.5)
+        )
+        self.smc_action_temperature = float(
+            kwargs.get('smc_action_temperature', 1.0)
+        )
+        self.smc_resample_interval = int(kwargs.get('smc_resample_interval', 1))
+        if self.smc_particles < 1:
+            raise ValueError('smc_particles must be >= 1')
+        if self.smc_resample_interval < 1:
+            raise ValueError('smc_resample_interval must be >= 1')
+        if not 0.0 < self.smc_resample_threshold <= 1.0:
+            raise ValueError('smc_resample_threshold must be in (0, 1]')
+        if (
+            not math.isfinite(self.smc_action_temperature)
+            or self.smc_action_temperature <= 0.0
+        ):
+            raise ValueError('smc_action_temperature must be finite and positive')
+        if self.smc_particles > 1:
+            if not 0 <= self.image_steps_phase1 < self.steps:
+                raise ValueError(
+                    'SMC particle sampling requires at least one phase-2 '
+                    'action step'
+                )
+            if self.use_dllm_cache:
+                raise ValueError(
+                    'SMC particle sampling does not yet support dLLM '
+                    'feature-cache denoising'
+                )
+            if self.remdm_strategy not in {'none', 'loop'}:
+                raise ValueError(
+                    "SMC particle sampling supports remdm_strategy 'none' or "
+                    "'loop' only (the ReMDM posterior strategies keep "
+                    'per-sequence state that is not particle-aware)'
+                )
+            if self.use_vote_ensemble:
+                raise ValueError(
+                    'SMC particle sampling and the vote ensemble are mutually '
+                    'exclusive (both select among candidate action chunks)'
+                )
+            if self.action_argmax:
+                print(
+                    '[smc] WARNING: --action_argmax limits particle diversity '
+                    'to reveal-order and image-sampling noise'
+                )
+        self.smc_resamples = 0
+        self.smc_phase2_steps = 0
         self.best_step_counter = {}
         self.kv_cache_hits = 0
         self.kv_cache_misses = 0
@@ -2578,6 +2704,10 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled_capped(EmuVLAModel):
         print('remdm_loop_tail_freeze:', self.remdm_loop_tail_freeze)
         print('remdm_loop_start_step:', self.remdm_loop_start_step)
         print('action_argmax:', self.action_argmax)
+        print('smc_particles:', self.smc_particles)
+        print('smc_resample_threshold:', self.smc_resample_threshold)
+        print('smc_action_temperature:', self.smc_action_temperature)
+        print('smc_resample_interval:', self.smc_resample_interval)
         print('debug_image:', self.debug_image)
         print('use_kv_cache:', self.use_kv_cache)
         print('remove_action_tail:', self.remove_action_tail)
@@ -2798,6 +2928,11 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled_capped(EmuVLAModel):
                 device=input_ids_gen.device,
             )
         remdm_step_stats = {'remasked': 0, 'unmasked': 0}
+        smc_active = self.smc_particles > 1
+        smc_log_weights = None
+        smc_traj_logprob = None
+        smc_traj_tokens = None
+        smc_step_stats = {} if smc_active else None
 
         # Each phase has an independent enable flag and refresh cadence.
         dllm_active_phase1 = self.use_dllm_cache_phase1 and kv_cache is not None
@@ -2812,6 +2947,26 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled_capped(EmuVLAModel):
                 ratio = 1.0 * (step + 1) / total_steps
                 image_only = step < self.image_steps_phase1
                 phase2_step = step - self.image_steps_phase1 if not image_only else None
+
+                if smc_active and not image_only and input_ids.shape[0] == 1:
+                    # SR-SMC fork at phase-2 start: per-particle suffix state,
+                    # shared read-only prefix KV via broadcast views (phase 1
+                    # stays single-trajectory).
+                    n_particles = self.smc_particles
+                    input_ids = input_ids.repeat(n_particles, 1)
+                    input_ids_gen = input_ids_gen.repeat(n_particles, 1)
+                    if kv_attention_mask is not None:
+                        kv_attention_mask = kv_attention_mask.expand(
+                            n_particles, *kv_attention_mask.shape[1:]
+                        )
+                    kv_cache = _expand_kv_cache_batch(kv_cache, n_particles)
+                    smc_log_weights = torch.zeros(
+                        n_particles,
+                        device=self.device,
+                        dtype=torch.float32,
+                    )
+                    smc_traj_logprob = torch.zeros_like(smc_log_weights)
+                    smc_traj_tokens = torch.zeros_like(smc_log_weights)
 
                 if not image_only and phase2_step == 0:
                     # Never carry phase-1 features into the joint phase.
@@ -2901,6 +3056,8 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled_capped(EmuVLAModel):
                             remdm_loop_k=self.remdm_loop_k,
                             remdm_loop_tail_freeze=self.remdm_loop_tail_freeze,
                             remdm_loop_start_step=self.remdm_loop_start_step,
+                            smc_stats=smc_step_stats,
+                            smc_action_temperature=self.smc_action_temperature,
                             action_argmax=self.action_argmax,
                         )
 
@@ -2921,6 +3078,45 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled_capped(EmuVLAModel):
                             self.dllm_cache_phase2_refreshes += 1
                     else:
                         input_ids, input_ids_gen, temperature, sampled_ids = _joint_step()
+
+                if smc_active and smc_log_weights is not None and not image_only:
+                    # SR-SMC re-weight: accumulate this step's committed
+                    # action-token log confidence (paper Eq. 13), then
+                    # resample ancestors on ESS collapse (Eq. 14) at the
+                    # configured cadence.  The trajectory totals survive
+                    # resampling (gathered, not zeroed) so the final pick is
+                    # a length-fair mean over each particle's executed span.
+                    smc_increment = smc_step_stats.get('action_commit_logprob')
+                    smc_count = smc_step_stats.get('action_commit_count')
+                    if smc_increment is not None:
+                        smc_increment = smc_increment.detach().to(
+                            device=smc_log_weights.device,
+                            dtype=smc_log_weights.dtype,
+                        )
+                        smc_log_weights += smc_increment
+                        smc_traj_logprob += smc_increment
+                    if smc_count is not None:
+                        smc_traj_tokens += smc_count.detach().to(
+                            device=smc_traj_tokens.device,
+                            dtype=smc_traj_tokens.dtype,
+                        )
+                    self.smc_phase2_steps += 1
+                    if (
+                        step < total_steps - 1
+                        and (phase2_step + 1) % self.smc_resample_interval == 0
+                    ):
+                        ess = smc_effective_sample_size(smc_log_weights)
+                        if ess < self.smc_resample_threshold * self.smc_particles:
+                            ancestor_idx = smc_resample_indices(
+                                smc_log_weights,
+                                generator=generator,
+                            )
+                            input_ids = input_ids[ancestor_idx]
+                            input_ids_gen = input_ids_gen[ancestor_idx]
+                            smc_traj_logprob = smc_traj_logprob[ancestor_idx]
+                            smc_traj_tokens = smc_traj_tokens[ancestor_idx]
+                            smc_log_weights.zero_()
+                            self.smc_resamples += 1
 
                 if self.use_vote_ensemble and not image_only:
                     has_eoa, step_action_pred, _ = self._decode_action_pred_from_outputs(sampled_ids, last_token_id)
@@ -2949,7 +3145,19 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled_capped(EmuVLAModel):
 
             self.remdm_remasks += int(remdm_step_stats['remasked'])
             self.remdm_unmasks += int(remdm_step_stats['unmasked'])
-            outputs = sampled_ids
+            if (
+                smc_active
+                and smc_traj_logprob is not None
+                and sampled_ids.shape[0] > 1
+            ):
+                # Final SR-SMC selection: highest mean committed-token
+                # confidence over the executed action span (length-fair when
+                # particles commit EOA at different positions).
+                smc_scores = smc_traj_logprob / smc_traj_tokens.clamp_min(1.0)
+                best_particle = int(torch.argmax(smc_scores).item())
+                outputs = sampled_ids[best_particle:best_particle + 1]
+            else:
+                outputs = sampled_ids
             elapsed = time.perf_counter() - start
             self.inference_time.append(outputs.shape[-1] / elapsed)
 

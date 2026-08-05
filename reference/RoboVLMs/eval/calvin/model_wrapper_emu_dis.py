@@ -541,6 +541,9 @@ class EmuVLAModel:   # 输出仅action, 标准自回归生成
 
     def preprocess(self, obs, lang, mode="continuous"):
         # preprocess image
+        # The step() offload parks the vision tokenizer on CPU during the
+        # denoise loop; bring it back for this step's encode.
+        self.image_tokenizer = self.image_tokenizer.to(self.device)
         image = obs["rgb_obs"]["rgb_static"]
         image = Image.fromarray(image)
         image_x = self.image_processor(image, return_tensors="pt")["pixel_values"].cuda()
@@ -1506,6 +1509,26 @@ def prepare_denoise_kv_cache_full(model, prefix_input_ids):
         'cached_prefix_input_ids': prefix_input_ids,
         'prefix_next_logits': outputs['logits'][:, -1:, :].detach().clone(),
     }
+
+
+def _prepend_prefix_logit_(logits, prefix_logit, out_len, chunk=64):
+    """In-place, bounded-memory equivalent of
+    ``torch.cat([prefix_logit, logits[:, :out_len - 1, :]], dim=1)``.
+
+    The per-step logits tensor is large (``[N, ~817, vocab]`` float32 ~= 576
+    MiB per particle) and ``torch.cat`` allocates a second full-size copy.
+    This shifts the existing tensor down by one row (dropping the last row)
+    and writes ``prefix_logit`` into row 0 using at most ``chunk`` rows of
+    scratch memory. Result is bit-identical to the cat.
+    """
+    prefix_logit = prefix_logit.to(device=logits.device, dtype=logits.dtype)
+    j = out_len
+    while j > 1:
+        lo = max(1, j - chunk)
+        logits[:, lo:j, :] = logits[:, lo - 1:j - 1, :].clone()
+        j = lo
+    logits[:, :1, :] = prefix_logit
+    return logits[:, :out_len, :]
 
 
 def _expand_kv_cache_batch(kv_cache, num_particles):
@@ -2700,8 +2723,11 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled(EmuVLAModel):
         self.smc_action_temperature = float(
             kwargs.get("smc_action_temperature", 1.0)
         )
+        self.smc_resample_interval = int(kwargs.get("smc_resample_interval", 1))
         if self.smc_particles < 1:
             raise ValueError("smc_particles must be >= 1")
+        if self.smc_resample_interval < 1:
+            raise ValueError("smc_resample_interval must be >= 1")
         if not 0.0 < self.smc_resample_threshold <= 1.0:
             raise ValueError("smc_resample_threshold must be in (0, 1]")
         if (
@@ -2727,6 +2753,13 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled(EmuVLAModel):
                 )
         self.smc_resamples = 0
         self.smc_phase2_steps = 0
+        # Park the ~0.6 GB vision tokenizer on CPU between the per-step encode
+        # and the next env step; auto-enabled for particle runs where the
+        # batched fp32 logits dominate the memory budget.
+        self.offload_vision_tokenizer = bool(
+            kwargs.get("offload_vision_tokenizer", False)
+            or self.smc_particles > 1
+        )
         self.dllm_cache_refreshes=0
         self.dllm_cache_skips=0
         self.dllm_cache_phase1_refreshes=0
@@ -2758,6 +2791,8 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled(EmuVLAModel):
         print("smc_particles:",self.smc_particles)
         print("smc_resample_threshold:",self.smc_resample_threshold)
         print("smc_action_temperature:",self.smc_action_temperature)
+        print("smc_resample_interval:",self.smc_resample_interval)
+        print("offload_vision_tokenizer:",self.offload_vision_tokenizer)
         print("use_kv_cache:",self.use_kv_cache)
         print("use_dllm_cache:",self.use_dllm_cache)
         print("use_dllm_cache_phase1:",self.use_dllm_cache_phase1)
@@ -2774,6 +2809,11 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled(EmuVLAModel):
             image = Image.fromarray(image)
             image.save(f"./log/image_origin/obs_{self.count:03d}.jpg")
         image_code, gripper_code = self.preprocess(obs, goal, self.action_space)
+        if self.offload_vision_tokenizer:
+            # Frees ~0.6 GB for the particle denoise; preprocess reloads it
+            # on the next env step.
+            self.image_tokenizer = self.image_tokenizer.cpu()
+            torch.cuda.empty_cache()
 
         prompt,neg_prompt = goal, ""
 
@@ -2915,6 +2955,8 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled(EmuVLAModel):
             remdm_step_stats = {'remasked': 0, 'unmasked': 0}
             smc_active = self.smc_particles > 1
             smc_log_weights = None
+            smc_traj_logprob = None
+            smc_traj_tokens = None
             smc_step_stats = {} if smc_active else None
             dllm_active_phase1 = self.use_dllm_cache_phase1 and full_prefix_cache
             dllm_active_phase2 = self.use_dllm_cache_phase2 and full_prefix_cache
@@ -2948,6 +2990,8 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled(EmuVLAModel):
                             device=self.device,
                             dtype=torch.float32,
                         )
+                        smc_traj_logprob = torch.zeros_like(smc_log_weights)
+                        smc_traj_tokens = torch.zeros_like(smc_log_weights)
                     if kv_cache is not None:
                         self.kv_cache_suffix_tokens += input_ids.shape[1]
 
@@ -3060,18 +3104,30 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled(EmuVLAModel):
                     if smc_active and smc_log_weights is not None and not image_only:
                         # SR-SMC re-weight: accumulate this step's committed
                         # action-token log confidence (paper Eq. 13), then
-                        # resample ancestors on ESS collapse (Eq. 14).  The
-                        # last step never resamples so the final argmax pick
-                        # reflects the weights accumulated since the last
-                        # resample.
+                        # resample ancestors on ESS collapse (Eq. 14) at the
+                        # configured cadence.  The trajectory totals survive
+                        # resampling (gathered, not zeroed) so the final pick
+                        # is a length-fair mean over each particle's executed
+                        # span.
                         smc_increment = smc_step_stats.get('action_commit_logprob')
+                        smc_count = smc_step_stats.get('action_commit_count')
                         if smc_increment is not None:
-                            smc_log_weights += smc_increment.detach().to(
+                            smc_increment = smc_increment.detach().to(
                                 device=smc_log_weights.device,
                                 dtype=smc_log_weights.dtype,
                             )
+                            smc_log_weights += smc_increment
+                            smc_traj_logprob += smc_increment
+                        if smc_count is not None:
+                            smc_traj_tokens += smc_count.detach().to(
+                                device=smc_traj_tokens.device,
+                                dtype=smc_traj_tokens.dtype,
+                            )
                         self.smc_phase2_steps += 1
-                        if step < total_steps - 1:
+                        if (
+                            step < total_steps - 1
+                            and (phase2_step + 1) % self.smc_resample_interval == 0
+                        ):
                             ess = smc_effective_sample_size(smc_log_weights)
                             if ess < self.smc_resample_threshold * self.smc_particles:
                                 ancestor_idx = smc_resample_indices(
@@ -3080,17 +3136,22 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled(EmuVLAModel):
                                 )
                                 input_ids = input_ids[ancestor_idx]
                                 input_ids_gen = input_ids_gen[ancestor_idx]
+                                smc_traj_logprob = smc_traj_logprob[ancestor_idx]
+                                smc_traj_tokens = smc_traj_tokens[ancestor_idx]
                                 smc_log_weights.zero_()
                                 self.smc_resamples += 1
                 self.remdm_remasks += int(remdm_step_stats['remasked'])
                 self.remdm_unmasks += int(remdm_step_stats['unmasked'])
                 if (
                     smc_active
-                    and smc_log_weights is not None
+                    and smc_traj_logprob is not None
                     and sampled_ids.shape[0] > 1
                 ):
-                    # Final SR-SMC selection: max-weight particle.
-                    best_particle = int(torch.argmax(smc_log_weights).item())
+                    # Final SR-SMC selection: highest mean committed-token
+                    # confidence over the executed action span (length-fair
+                    # when particles commit EOA at different positions).
+                    smc_scores = smc_traj_logprob / smc_traj_tokens.clamp_min(1.0)
+                    best_particle = int(torch.argmax(smc_scores).item())
                     outputs = sampled_ids[best_particle:best_particle + 1]
                 else:
                     outputs = sampled_ids
@@ -3120,6 +3181,11 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled(EmuVLAModel):
                 image_1=outputs[:,img_index[1][0]+1:eof_index[1][0]]-self.bov_token_id
                 image_1=image_1.view(-1, 25,25).cpu()
                 with torch.no_grad():
+                    # Decode on whichever device the tokenizer currently
+                    # occupies (CPU while offloaded).
+                    image_1 = image_1.to(
+                        next(self.image_tokenizer.parameters()).device
+                    )
                     recon = self.image_tokenizer.decode(image_1)
                     recon_images = self.image_processor.postprocess(recon)["pixel_values"]
                 for idx, im in enumerate(recon_images):
@@ -3233,10 +3299,15 @@ def denoise_2phase_decoupled(
             device=logits.device,
             dtype=logits.dtype,
         )
-        logits = torch.cat(
-            [prefix_logit, logits[:, :seq_len - 1, :]],
-            dim=1,
-        )
+        if logits.shape[0] > 1:
+            # Particle batches: avoid torch.cat's second full-size fp32 copy
+            # (~0.6 GB per particle transient).
+            logits = _prepend_prefix_logit_(logits, prefix_logit, seq_len)
+        else:
+            logits = torch.cat(
+                [prefix_logit, logits[:, :seq_len - 1, :]],
+                dim=1,
+            )
     else:
         logits = logits[:, -(seq_len + 1):-1, :]
         # Preserve the original CALVIN baseline numerics when dLLM/full-prefix
@@ -3370,12 +3441,30 @@ def denoise_2phase_decoupled(
         if smc_stats is not None:
             # SR-SMC incremental weight (paper Eq. 13): log confidence of the
             # action tokens committed this step, i.e. positions that were
-            # masked and leave this step unmasked.
-            newly_committed = unknown_map[:, image_len + 1:] & ~action_masking
+            # masked and leave this step unmasked.  Positions beyond a row's
+            # first committed EOA never reach the FAST decoder and the model
+            # is usually very confident on that filler, so counting them
+            # would bias resampling toward early-EOA particles; exclude them.
+            act_committed = ~action_masking
+            act_ids = sampled_ids[:, image_len + 1:]
+            act_positions = torch.arange(
+                act_ids.shape[1], device=act_ids.device
+            ).unsqueeze(0)
+            eoa_committed = (act_ids == 151845) & act_committed
+            first_eoa = torch.where(
+                eoa_committed,
+                act_positions,
+                torch.full_like(act_positions, act_ids.shape[1]),
+            ).min(dim=-1).values
+            executed_span = act_positions <= first_eoa.unsqueeze(-1)
+            newly_committed = (
+                unknown_map[:, image_len + 1:] & act_committed & executed_span
+            )
             smc_stats['action_commit_logprob'] = smc_commit_log_prob(
                 newly_committed,
                 clean_candidate_probs[:, image_len + 1:],
             )
+            smc_stats['action_commit_count'] = newly_committed.sum(dim=-1)
 
     image_temperature = image_temperature * (1.0 - ratio)
     masking = torch.cat([image_masking, boa_keep, action_masking], dim=1)
