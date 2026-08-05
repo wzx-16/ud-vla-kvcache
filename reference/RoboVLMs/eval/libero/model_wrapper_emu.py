@@ -2153,6 +2153,15 @@ def denoise_2phase_decoupled_capped(
                 clean_candidate_probs[:, image_len + 1:],
             )
             smc_stats['action_commit_count'] = newly_committed.sum(dim=-1)
+            # Current-state potential for the 'state' weight mode: the
+            # model's present likelihood of every committed executed-span
+            # token (re-scored under this step's context).
+            committed_span = act_committed & executed_span
+            smc_stats['action_state_logprob'] = smc_commit_log_prob(
+                committed_span,
+                clean_candidate_probs[:, image_len + 1:],
+            )
+            smc_stats['action_state_count'] = committed_span.sum(dim=-1)
 
     masking = torch.cat([image_masking, boa_keep, action_masking], dim=1)
     if scheduler is not None:
@@ -2637,6 +2646,9 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled_capped(EmuVLAModel):
             kwargs.get('smc_action_temperature', 1.0)
         )
         self.smc_resample_interval = int(kwargs.get('smc_resample_interval', 1))
+        self.smc_weight_mode = str(kwargs.get('smc_weight_mode', 'commit'))
+        if self.smc_weight_mode not in {'commit', 'state'}:
+            raise ValueError("smc_weight_mode must be 'commit' or 'state'")
         if self.smc_particles < 1:
             raise ValueError('smc_particles must be >= 1')
         if self.smc_resample_interval < 1:
@@ -2708,6 +2720,7 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled_capped(EmuVLAModel):
         print('smc_resample_threshold:', self.smc_resample_threshold)
         print('smc_action_temperature:', self.smc_action_temperature)
         print('smc_resample_interval:', self.smc_resample_interval)
+        print('smc_weight_mode:', self.smc_weight_mode)
         print('debug_image:', self.debug_image)
         print('use_kv_cache:', self.use_kv_cache)
         print('remove_action_tail:', self.remove_action_tail)
@@ -2932,6 +2945,8 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled_capped(EmuVLAModel):
         smc_log_weights = None
         smc_traj_logprob = None
         smc_traj_tokens = None
+        smc_state_prev = None
+        smc_state_count = None
         smc_step_stats = {} if smc_active else None
 
         # Each phase has an independent enable flag and refresh cadence.
@@ -3080,26 +3095,47 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled_capped(EmuVLAModel):
                         input_ids, input_ids_gen, temperature, sampled_ids = _joint_step()
 
                 if smc_active and smc_log_weights is not None and not image_only:
-                    # SR-SMC re-weight: accumulate this step's committed
-                    # action-token log confidence (paper Eq. 13), then
-                    # resample ancestors on ESS collapse (Eq. 14) at the
-                    # configured cadence.  The trajectory totals survive
-                    # resampling (gathered, not zeroed) so the final pick is
-                    # a length-fair mean over each particle's executed span.
-                    smc_increment = smc_step_stats.get('action_commit_logprob')
-                    smc_count = smc_step_stats.get('action_commit_count')
-                    if smc_increment is not None:
-                        smc_increment = smc_increment.detach().to(
-                            device=smc_log_weights.device,
-                            dtype=smc_log_weights.dtype,
-                        )
-                        smc_log_weights += smc_increment
-                        smc_traj_logprob += smc_increment
-                    if smc_count is not None:
-                        smc_traj_tokens += smc_count.detach().to(
-                            device=smc_traj_tokens.device,
-                            dtype=smc_traj_tokens.dtype,
-                        )
+                    # SR-SMC re-weight, then resample ancestors on ESS
+                    # collapse (Eq. 14) at the configured cadence.  'commit'
+                    # accumulates confidence at commit time (Eq. 13); 'state'
+                    # uses the potential ratio of the current committed-span
+                    # likelihood, so increments also carry re-scoring drift
+                    # of earlier commits.
+                    if self.smc_weight_mode == 'state':
+                        state_logprob = smc_step_stats.get('action_state_logprob')
+                        state_count = smc_step_stats.get('action_state_count')
+                        if state_logprob is not None:
+                            state_logprob = state_logprob.detach().to(
+                                device=smc_log_weights.device,
+                                dtype=smc_log_weights.dtype,
+                            )
+                            prev = (
+                                smc_state_prev
+                                if smc_state_prev is not None
+                                else torch.zeros_like(state_logprob)
+                            )
+                            smc_log_weights += state_logprob - prev
+                            smc_state_prev = state_logprob
+                        if state_count is not None:
+                            smc_state_count = state_count.detach().to(
+                                device=smc_log_weights.device,
+                                dtype=smc_log_weights.dtype,
+                            )
+                    else:
+                        smc_increment = smc_step_stats.get('action_commit_logprob')
+                        smc_count = smc_step_stats.get('action_commit_count')
+                        if smc_increment is not None:
+                            smc_increment = smc_increment.detach().to(
+                                device=smc_log_weights.device,
+                                dtype=smc_log_weights.dtype,
+                            )
+                            smc_log_weights += smc_increment
+                            smc_traj_logprob += smc_increment
+                        if smc_count is not None:
+                            smc_traj_tokens += smc_count.detach().to(
+                                device=smc_traj_tokens.device,
+                                dtype=smc_traj_tokens.dtype,
+                            )
                     self.smc_phase2_steps += 1
                     if (
                         step < total_steps - 1
@@ -3115,6 +3151,10 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled_capped(EmuVLAModel):
                             input_ids_gen = input_ids_gen[ancestor_idx]
                             smc_traj_logprob = smc_traj_logprob[ancestor_idx]
                             smc_traj_tokens = smc_traj_tokens[ancestor_idx]
+                            if smc_state_prev is not None:
+                                smc_state_prev = smc_state_prev[ancestor_idx]
+                            if smc_state_count is not None:
+                                smc_state_count = smc_state_count[ancestor_idx]
                             smc_log_weights.zero_()
                             self.smc_resamples += 1
 
@@ -3150,10 +3190,18 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled_capped(EmuVLAModel):
                 and smc_traj_logprob is not None
                 and sampled_ids.shape[0] > 1
             ):
-                # Final SR-SMC selection: highest mean committed-token
-                # confidence over the executed action span (length-fair when
-                # particles commit EOA at different positions).
-                smc_scores = smc_traj_logprob / smc_traj_tokens.clamp_min(1.0)
+                # Final SR-SMC selection: length-fair mean confidence over
+                # the executed span.  'state' scores the FINAL context's
+                # assessment of the whole committed action; 'commit' uses
+                # the accumulated commit-time trajectory confidence.
+                if (
+                    self.smc_weight_mode == 'state'
+                    and smc_state_prev is not None
+                    and smc_state_count is not None
+                ):
+                    smc_scores = smc_state_prev / smc_state_count.clamp_min(1.0)
+                else:
+                    smc_scores = smc_traj_logprob / smc_traj_tokens.clamp_min(1.0)
                 best_particle = int(torch.argmax(smc_scores).item())
                 outputs = sampled_ids[best_particle:best_particle + 1]
             else:

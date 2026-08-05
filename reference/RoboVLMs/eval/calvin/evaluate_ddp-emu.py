@@ -666,6 +666,20 @@ def parser_args():
         ),
     )
     parser.add_argument(
+        "--smc_weight_mode",
+        default="commit",
+        choices=["commit", "state"],
+        help=(
+            "SMC importance-weight source. 'commit' accumulates token "
+            "confidence at commit time (SR-SMC Eq. 13). 'state' uses the "
+            "potential ratio of the model's CURRENT likelihood of all "
+            "committed executed-span action tokens, so weights also track "
+            "re-scoring drift of earlier commits as context fills in "
+            "(strictly generalizes 'commit'; same compute, no extra "
+            "forwards)."
+        ),
+    )
+    parser.add_argument(
         "--offload_vision_tokenizer",
         action="store_true",
         help=(
@@ -881,6 +895,7 @@ def main():
             smc_resample_threshold=args.smc_resample_threshold,
             smc_action_temperature=args.smc_action_temperature,
             smc_resample_interval=args.smc_resample_interval,
+            smc_weight_mode=args.smc_weight_mode,
             offload_vision_tokenizer=args.offload_vision_tokenizer,
             use_kv_cache=not args.disable_kv_cache,
             action_tokenizer=args.action_tokenizer,
@@ -1014,6 +1029,7 @@ def main():
             "smc_resample_threshold": float(model.smc_resample_threshold),
             "smc_action_temperature": float(model.smc_action_temperature),
             "smc_resample_interval": int(model.smc_resample_interval),
+            "smc_weight_mode": str(model.smc_weight_mode),
             "smc_resamples": int(model.smc_resamples),
             "smc_phase2_steps": int(model.smc_phase2_steps),
         })

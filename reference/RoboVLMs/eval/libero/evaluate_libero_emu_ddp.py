@@ -497,6 +497,20 @@ def parser_args():
         ),
     )
     parser.add_argument(
+        "--smc_weight_mode",
+        default="commit",
+        choices=["commit", "state"],
+        help=(
+            "SMC importance-weight source. 'commit' accumulates token "
+            "confidence at commit time (SR-SMC Eq. 13). 'state' uses the "
+            "potential ratio of the model's CURRENT likelihood of all "
+            "committed executed-span action tokens, so weights also track "
+            "re-scoring drift of earlier commits as context fills in "
+            "(strictly generalizes 'commit'; same compute, no extra "
+            "forwards)."
+        ),
+    )
+    parser.add_argument(
         "--use_dllm_cache",
         action="store_true",
         help="Deprecated compatibility alias for --use_dllm_cache_phase2.",
@@ -690,6 +704,7 @@ def main():
             smc_resample_threshold=args.smc_resample_threshold,
             smc_action_temperature=args.smc_action_temperature,
             smc_resample_interval=args.smc_resample_interval,
+            smc_weight_mode=args.smc_weight_mode,
             debug_image=args.debug_image,
             use_vote_ensemble=args.use_vote_ensemble,
             ensemble_mode=args.ensemble_mode,
@@ -850,6 +865,7 @@ def main():
                 "smc_resample_threshold": float(model.smc_resample_threshold),
                 "smc_action_temperature": float(model.smc_action_temperature),
                 "smc_resample_interval": int(model.smc_resample_interval),
+                "smc_weight_mode": str(model.smc_weight_mode),
                 "smc_resamples": smc_resamples,
                 "smc_phase2_steps": smc_phase2_steps,
             })
