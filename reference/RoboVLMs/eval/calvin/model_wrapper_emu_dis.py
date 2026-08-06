@@ -2725,8 +2725,13 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled(EmuVLAModel):
         )
         self.smc_resample_interval = int(kwargs.get("smc_resample_interval", 1))
         self.smc_weight_mode = str(kwargs.get("smc_weight_mode", "commit"))
-        if self.smc_weight_mode not in {"commit", "state"}:
-            raise ValueError("smc_weight_mode must be 'commit' or 'state'")
+        self.smc_blend_alpha = float(kwargs.get("smc_blend_alpha", 0.5))
+        if self.smc_weight_mode not in {"commit", "state", "blend", "latest"}:
+            raise ValueError(
+                "smc_weight_mode must be 'commit', 'state', 'blend' or 'latest'"
+            )
+        if not 0.0 <= self.smc_blend_alpha <= 1.0:
+            raise ValueError("smc_blend_alpha must be in [0, 1]")
         if self.smc_particles < 1:
             raise ValueError("smc_particles must be >= 1")
         if self.smc_resample_interval < 1:
@@ -2796,6 +2801,7 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled(EmuVLAModel):
         print("smc_action_temperature:",self.smc_action_temperature)
         print("smc_resample_interval:",self.smc_resample_interval)
         print("smc_weight_mode:",self.smc_weight_mode)
+        print("smc_blend_alpha:",self.smc_blend_alpha)
         print("offload_vision_tokenizer:",self.offload_vision_tokenizer)
         print("use_kv_cache:",self.use_kv_cache)
         print("use_dllm_cache:",self.use_dllm_cache)
@@ -2963,6 +2969,8 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled(EmuVLAModel):
             smc_traj_tokens = None
             smc_state_prev = None
             smc_state_count = None
+            smc_pos_logprob = None
+            smc_pos_active = None
             smc_step_stats = {} if smc_active else None
             dllm_active_phase1 = self.use_dllm_cache_phase1 and full_prefix_cache
             dllm_active_phase2 = self.use_dllm_cache_phase2 and full_prefix_cache
@@ -3112,9 +3120,12 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled(EmuVLAModel):
                         # collapse (Eq. 14) at the configured cadence.
                         # 'commit' accumulates confidence at commit time
                         # (Eq. 13); 'state' uses the potential ratio of the
-                        # current committed-span likelihood, so increments
-                        # also carry re-scoring drift of earlier commits.
-                        if self.smc_weight_mode == 'state':
+                        # current committed-span likelihood; 'blend' mixes
+                        # both so noisy early commit scores can be tempered
+                        # by later-context re-scoring.
+                        commit_inc = None
+                        state_inc = None
+                        if self.smc_weight_mode in ('state', 'blend'):
                             state_logprob = smc_step_stats.get('action_state_logprob')
                             state_count = smc_step_stats.get('action_state_count')
                             if state_logprob is not None:
@@ -3127,28 +3138,69 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled(EmuVLAModel):
                                     if smc_state_prev is not None
                                     else torch.zeros_like(state_logprob)
                                 )
-                                smc_log_weights += state_logprob - prev
+                                state_inc = state_logprob - prev
                                 smc_state_prev = state_logprob
                             if state_count is not None:
                                 smc_state_count = state_count.detach().to(
                                     device=smc_log_weights.device,
                                     dtype=smc_log_weights.dtype,
                                 )
-                        else:
+                        if self.smc_weight_mode in ('commit', 'blend'):
                             smc_increment = smc_step_stats.get('action_commit_logprob')
                             smc_count = smc_step_stats.get('action_commit_count')
                             if smc_increment is not None:
-                                smc_increment = smc_increment.detach().to(
+                                commit_inc = smc_increment.detach().to(
                                     device=smc_log_weights.device,
                                     dtype=smc_log_weights.dtype,
                                 )
-                                smc_log_weights += smc_increment
-                                smc_traj_logprob += smc_increment
+                                smc_traj_logprob += commit_inc
                             if smc_count is not None:
                                 smc_traj_tokens += smc_count.detach().to(
                                     device=smc_traj_tokens.device,
                                     dtype=smc_traj_tokens.dtype,
                                 )
+                        if self.smc_weight_mode == 'commit':
+                            if commit_inc is not None:
+                                smc_log_weights += commit_inc
+                        elif self.smc_weight_mode == 'state':
+                            if state_inc is not None:
+                                smc_log_weights += state_inc
+                        elif self.smc_weight_mode == 'latest':
+                            # Swap ledger: each position carries its most
+                            # recent commit-time confidence; remask (or
+                            # EOA-span shrink) debits the old value,
+                            # re-commit credits the fresh one.
+                            span_mask = smc_step_stats.get('action_span_mask')
+                            token_logprob = smc_step_stats.get('action_token_logprob')
+                            if span_mask is not None and token_logprob is not None:
+                                span_mask = span_mask.detach()
+                                token_logprob = token_logprob.detach().to(
+                                    device=smc_log_weights.device,
+                                    dtype=smc_log_weights.dtype,
+                                )
+                                if smc_pos_logprob is None:
+                                    smc_pos_logprob = torch.zeros_like(token_logprob)
+                                    smc_pos_active = torch.zeros_like(span_mask)
+                                newly_credit = span_mask & ~smc_pos_active
+                                newly_removed = smc_pos_active & ~span_mask
+                                zeros = torch.zeros_like(token_logprob)
+                                smc_log_weights += (
+                                    torch.where(newly_credit, token_logprob, zeros).sum(-1)
+                                    - torch.where(newly_removed, smc_pos_logprob, zeros).sum(-1)
+                                )
+                                smc_pos_logprob = torch.where(
+                                    newly_credit, token_logprob, smc_pos_logprob
+                                )
+                                smc_pos_logprob = torch.where(
+                                    newly_removed, zeros, smc_pos_logprob
+                                )
+                                smc_pos_active = span_mask.clone()
+                        else:
+                            alpha = self.smc_blend_alpha
+                            if commit_inc is not None:
+                                smc_log_weights += alpha * commit_inc
+                            if state_inc is not None:
+                                smc_log_weights += (1.0 - alpha) * state_inc
                         self.smc_phase2_steps += 1
                         if (
                             step < total_steps - 1
@@ -3168,6 +3220,9 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled(EmuVLAModel):
                                     smc_state_prev = smc_state_prev[ancestor_idx]
                                 if smc_state_count is not None:
                                     smc_state_count = smc_state_count[ancestor_idx]
+                                if smc_pos_logprob is not None:
+                                    smc_pos_logprob = smc_pos_logprob[ancestor_idx]
+                                    smc_pos_active = smc_pos_active[ancestor_idx]
                                 smc_log_weights.zero_()
                                 self.smc_resamples += 1
                 self.remdm_remasks += int(remdm_step_stats['remasked'])
@@ -3179,16 +3234,27 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled(EmuVLAModel):
                 ):
                     # Final SR-SMC selection: length-fair mean confidence over
                     # the executed span.  'state' scores the FINAL context's
-                    # assessment of the whole committed action; 'commit' uses
-                    # the accumulated commit-time trajectory confidence.
-                    if (
-                        self.smc_weight_mode == 'state'
-                        and smc_state_prev is not None
-                        and smc_state_count is not None
+                    # assessment; 'commit' the accumulated commit-time
+                    # trajectory; 'blend' mixes both means.
+                    commit_scores = smc_traj_logprob / smc_traj_tokens.clamp_min(1.0)
+                    state_scores = None
+                    if smc_state_prev is not None and smc_state_count is not None:
+                        state_scores = smc_state_prev / smc_state_count.clamp_min(1.0)
+                    if self.smc_weight_mode == 'state' and state_scores is not None:
+                        smc_scores = state_scores
+                    elif self.smc_weight_mode == 'blend' and state_scores is not None:
+                        alpha = self.smc_blend_alpha
+                        smc_scores = alpha * commit_scores + (1.0 - alpha) * state_scores
+                    elif (
+                        self.smc_weight_mode == 'latest'
+                        and smc_pos_logprob is not None
                     ):
-                        smc_scores = smc_state_prev / smc_state_count.clamp_min(1.0)
+                        # Mean latest-commit confidence of the current composition.
+                        smc_scores = smc_pos_logprob.sum(-1) / smc_pos_active.sum(
+                            -1
+                        ).float().clamp_min(1.0)
                     else:
-                        smc_scores = smc_traj_logprob / smc_traj_tokens.clamp_min(1.0)
+                        smc_scores = commit_scores
                     best_particle = int(torch.argmax(smc_scores).item())
                     outputs = sampled_ids[best_particle:best_particle + 1]
                 else:
@@ -3512,6 +3578,11 @@ def denoise_2phase_decoupled(
                 clean_candidate_probs[:, image_len + 1:],
             )
             smc_stats['action_state_count'] = committed_span.sum(dim=-1)
+            # Per-position materials for the 'latest' swap ledger.
+            smc_stats['action_span_mask'] = committed_span
+            smc_stats['action_token_logprob'] = torch.log(
+                clean_candidate_probs[:, image_len + 1:].float().clamp_min(1e-20)
+            )
 
     image_temperature = image_temperature * (1.0 - ratio)
     masking = torch.cat([image_masking, boa_keep, action_masking], dim=1)

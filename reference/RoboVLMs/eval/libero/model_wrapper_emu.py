@@ -1844,6 +1844,231 @@ def _mask_schedule_alpha(noise_schedule, progress):
     return float((1.0 - mask_ratio).clamp(min=0.0, max=1.0).item())
 
 
+def _denoise_phase2_shared_image(
+    model,
+    input_ids,
+    input_ids_gen,
+    generator,
+    ratio,
+    mask_token_id,
+    noise_schedule,
+    seq_len,
+    temperature,
+    allowed_action_token_ids,
+    allowed_image_token_ids,
+    phase2_step,
+    phase2_total,
+    scheduler,
+    past_key_values,
+    cached_prefix_input_ids,
+    kv_attention_mask,
+    prefix_next_logits,
+    action_noise_schedule,
+    remdm_strategy,
+    remdm_temperature,
+    remdm_loop_k,
+    remdm_loop_tail_freeze,
+    remdm_loop_start_step,
+    remdm_stats,
+    smc_stats,
+    smc_action_temperature,
+    action_argmax,
+):
+    """Phase-2 step with one shared image trajectory and per-particle actions.
+
+    Valid because the blockwise mask gives image queries no action keys
+    (information flows image -> action only), so the image denoise is
+    action-independent: pass 1 runs it once at batch 1 and extends the prefix
+    KV with the image rows; pass 2 denoises only the [BOA + action] rows per
+    particle against broadcast views of that extended cache.  Callers must
+    keep the image part of every particle row identical (guaranteed by the
+    fork and by this function broadcasting the shared reveal).
+    """
+    num_particles = input_ids.shape[0]
+    image_len = seq_len - 70
+    act_len = 69
+    prefix_len = cached_prefix_input_ids.shape[1]
+
+    # ---- Pass 1 (batch 1): shared image denoise, extends the prefix KV ----
+    image_in = input_ids[:1, :image_len]
+    pass1_mask = kv_attention_mask[:, :, :image_len, :prefix_len + image_len]
+    out1 = model(
+        input_ids=image_in,
+        attention_mask=pass1_mask.to(dtype=model.dtype),
+        past_key_values=past_key_values,
+        use_cache=True,
+    )
+    image_logits = torch.cat(
+        [
+            prefix_next_logits.to(
+                device=out1['logits'].device, dtype=out1['logits'].dtype
+            ),
+            out1['logits'][:, :image_len - 1, :],
+        ],
+        dim=1,
+    )
+    if allowed_image_token_ids is not None:
+        _restrict_logits_to_allowed_ids_(image_logits, allowed_image_token_ids)
+
+    sampled_image_ids, image_probs = _sample_logits_reference(
+        image_logits, generator=generator
+    )
+    image_gen = input_ids_gen[:1, :image_len]
+    image_unknown = image_gen == mask_token_id
+    sampled_image_ids = torch.where(image_unknown, sampled_image_ids, image_gen)
+    image_sel = torch.gather(
+        image_probs, -1, sampled_image_ids.long()[..., None]
+    ).squeeze(-1)
+    image_sel = torch.where(
+        image_unknown, image_sel, torch.finfo(image_sel.dtype).max
+    )
+
+    temperature = temperature * (1.0 - ratio)
+    mask_ratio = noise_schedule(torch.tensor(ratio))
+    image_mask_len = (image_len * mask_ratio).floor().unsqueeze(0).to(image_logits.device)
+    image_mask_len = torch.clamp(
+        image_mask_len,
+        min=torch.zeros_like(image_mask_len),
+        max=image_unknown.sum(dim=-1, keepdim=True),
+    )
+    image_masking = mask_by_random_topk(
+        image_mask_len, image_sel, temperature, generator=generator
+    )
+
+    # ---- Pass 2 (batch N): per-particle [BOA + action] rows ----
+    ext_past = _expand_kv_cache_batch(
+        {'past_key_values': out1['past_key_values']}, num_particles
+    )['past_key_values']
+    act_in = input_ids[:, image_len:]
+    pass2_mask = kv_attention_mask[:, :, image_len:, :].expand(
+        num_particles, -1, -1, -1
+    )
+    act_logits_full = forward(
+        model,
+        act_in,
+        attention_mask=pass2_mask,
+        past_key_values=ext_past,
+        use_cache=True,
+    )
+    # Row i of pass-2 output predicts act position i (rows are BOA..act67).
+    action_logits = act_logits_full[:, :act_len, :]
+    if allowed_action_token_ids is not None:
+        _restrict_logits_to_allowed_ids_(action_logits, allowed_action_token_ids)
+    if remdm_strategy != 'none' and remdm_temperature != 1.0:
+        action_logits.div_(remdm_temperature)
+    if smc_stats is not None and smc_action_temperature != 1.0:
+        action_logits.div_(smc_action_temperature)
+
+    sampled_act, act_probs = _sample_logits_reference(
+        action_logits,
+        generator=generator,
+        argmax_from=0 if action_argmax else None,
+    )
+    act_gen = input_ids_gen[:, image_len + 1:]
+    act_unknown = act_gen == mask_token_id
+    sampled_act = torch.where(act_unknown, sampled_act, act_gen)
+    clean_act_probs = torch.gather(
+        act_probs, -1, sampled_act.long()[..., None]
+    ).squeeze(-1)
+    act_sel = torch.where(
+        act_unknown, clean_act_probs, torch.finfo(clean_act_probs.dtype).max
+    )
+
+    action_phase_ratio = (
+        (phase2_step + 1) / phase2_total if phase2_total and phase2_total > 0 else 1.0
+    )
+    action_schedule = (
+        action_noise_schedule if action_noise_schedule is not None else noise_schedule
+    )
+    action_mask_ratio = action_schedule(torch.tensor(action_phase_ratio))
+    # 70-token logical span to match the joint path's schedule arithmetic.
+    action_mask_len = (70 * action_mask_ratio).floor().unsqueeze(0).to(action_logits.device)
+    action_mask_len = torch.clamp(
+        action_mask_len,
+        min=torch.zeros_like(action_mask_len),
+        max=act_unknown.sum(dim=-1, keepdim=True),
+    )
+    action_mask_len = torch.clamp(action_mask_len, max=68)
+    action_masking = mask_by_random_topk(
+        action_mask_len, act_sel, temperature, generator=generator
+    )
+
+    if remdm_strategy == 'loop':
+        in_loop_window = (
+            phase2_step is not None
+            and phase2_total
+            and remdm_loop_start_step <= phase2_step
+            and phase2_step < phase2_total - remdm_loop_tail_freeze
+        )
+        if in_loop_window:
+            loop_remask = loop_remask_positions(
+                act_gen,
+                clean_act_probs,
+                mask_token_id=mask_token_id,
+                eoa_token_id=151845,
+                k=remdm_loop_k,
+            )
+            action_masking = action_masking | loop_remask
+            if remdm_stats is not None:
+                remdm_stats['remasked'] = (
+                    remdm_stats.get('remasked', 0) + loop_remask.sum()
+                )
+        if remdm_stats is not None:
+            remdm_stats['unmasked'] = (
+                remdm_stats.get('unmasked', 0)
+                + (act_unknown & ~action_masking).sum()
+            )
+
+    if smc_stats is not None:
+        act_committed = ~action_masking
+        act_positions = torch.arange(
+            act_len, device=sampled_act.device
+        ).unsqueeze(0)
+        eoa_committed = (sampled_act == 151845) & act_committed
+        first_eoa = torch.where(
+            eoa_committed,
+            act_positions,
+            torch.full_like(act_positions, act_len),
+        ).min(dim=-1).values
+        executed_span = act_positions <= first_eoa.unsqueeze(-1)
+        newly_committed = act_unknown & act_committed & executed_span
+        smc_stats['action_commit_logprob'] = smc_commit_log_prob(
+            newly_committed, clean_act_probs
+        )
+        smc_stats['action_commit_count'] = newly_committed.sum(dim=-1)
+        committed_span = act_committed & executed_span
+        smc_stats['action_state_logprob'] = smc_commit_log_prob(
+            committed_span, clean_act_probs
+        )
+        smc_stats['action_state_count'] = committed_span.sum(dim=-1)
+        # Per-position materials for the 'latest' swap ledger.
+        smc_stats['action_span_mask'] = committed_span
+        smc_stats['action_token_logprob'] = torch.log(
+            clean_act_probs.float().clamp_min(1e-20)
+        )
+
+    # ---- Reassemble full-width state (shared image broadcast to N rows) ----
+    boa_col = input_ids_gen[:, image_len:image_len + 1]
+    sampled_ids = torch.cat(
+        [sampled_image_ids.expand(num_particles, -1), boa_col, sampled_act],
+        dim=1,
+    )
+    masking = torch.cat(
+        [
+            image_masking.expand(num_particles, -1),
+            torch.zeros_like(boa_col, dtype=torch.bool),
+            action_masking,
+        ],
+        dim=1,
+    )
+    if scheduler is not None:
+        unknown_map = input_ids_gen == mask_token_id
+        scheduler.step(masking, unknown_map, input_ids_gen, image_len, mask_token_id)
+    input_ids_gen = torch.where(masking, mask_token_id, sampled_ids)
+    input_ids[:, -seq_len:] = input_ids_gen
+    return input_ids, input_ids_gen, temperature, sampled_ids
+
+
 def denoise_2phase_decoupled_capped(
     model,
     input_ids,
@@ -1878,6 +2103,7 @@ def denoise_2phase_decoupled_capped(
     remdm_loop_start_step=0,
     smc_stats=None,
     smc_action_temperature=1.0,
+    smc_shared_image=False,
     action_argmax=False,
 ):
     use_kv_cache = past_key_values is not None and cached_prefix_input_ids is not None
@@ -1964,6 +2190,43 @@ def denoise_2phase_decoupled_capped(
         boa_keep = torch.zeros(unknown_map[:, image_len:image_len + 1].shape, dtype=torch.bool, device=unknown_map.device)
         action_masking = torch.ones_like(unknown_map[:, image_len + 1:], dtype=torch.bool)
     else:
+        if (
+            smc_shared_image
+            and use_kv_cache
+            and input_ids.shape[0] > 1
+            and kv_attention_mask is not None
+            and prefix_next_logits is not None
+        ):
+            return _denoise_phase2_shared_image(
+                model,
+                input_ids,
+                input_ids_gen,
+                generator,
+                ratio,
+                mask_token_id,
+                noise_schedule,
+                seq_len,
+                temperature,
+                allowed_action_token_ids,
+                allowed_image_token_ids,
+                phase2_step,
+                phase2_total,
+                scheduler,
+                past_key_values,
+                cached_prefix_input_ids,
+                kv_attention_mask,
+                prefix_next_logits,
+                action_noise_schedule,
+                remdm_strategy,
+                remdm_temperature,
+                remdm_loop_k,
+                remdm_loop_tail_freeze,
+                remdm_loop_start_step,
+                remdm_stats,
+                smc_stats,
+                smc_action_temperature,
+                action_argmax,
+            )
         if use_kv_cache:
             if kv_attention_mask is None:
                 kv_attention_mask = _cached_suffix_attention_mask(model, cached_prefix_input_ids, input_ids)
@@ -2162,6 +2425,11 @@ def denoise_2phase_decoupled_capped(
                 clean_candidate_probs[:, image_len + 1:],
             )
             smc_stats['action_state_count'] = committed_span.sum(dim=-1)
+            # Per-position materials for the 'latest' swap ledger.
+            smc_stats['action_span_mask'] = committed_span
+            smc_stats['action_token_logprob'] = torch.log(
+                clean_candidate_probs[:, image_len + 1:].float().clamp_min(1e-20)
+            )
 
     masking = torch.cat([image_masking, boa_keep, action_masking], dim=1)
     if scheduler is not None:
@@ -2647,8 +2915,14 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled_capped(EmuVLAModel):
         )
         self.smc_resample_interval = int(kwargs.get('smc_resample_interval', 1))
         self.smc_weight_mode = str(kwargs.get('smc_weight_mode', 'commit'))
-        if self.smc_weight_mode not in {'commit', 'state'}:
-            raise ValueError("smc_weight_mode must be 'commit' or 'state'")
+        self.smc_shared_image = bool(kwargs.get('smc_shared_image', False))
+        self.smc_blend_alpha = float(kwargs.get('smc_blend_alpha', 0.5))
+        if self.smc_weight_mode not in {'commit', 'state', 'blend', 'latest'}:
+            raise ValueError(
+                "smc_weight_mode must be 'commit', 'state', 'blend' or 'latest'"
+            )
+        if not 0.0 <= self.smc_blend_alpha <= 1.0:
+            raise ValueError('smc_blend_alpha must be in [0, 1]')
         if self.smc_particles < 1:
             raise ValueError('smc_particles must be >= 1')
         if self.smc_resample_interval < 1:
@@ -2682,11 +2956,19 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled_capped(EmuVLAModel):
                     'SMC particle sampling and the vote ensemble are mutually '
                     'exclusive (both select among candidate action chunks)'
                 )
+            if self.smc_shared_image and not self.use_kv_cache:
+                raise ValueError(
+                    'smc_shared_image requires the prefix KV cache (the '
+                    'two-pass split extends it with the image rows)'
+                )
             if self.action_argmax:
                 print(
                     '[smc] WARNING: --action_argmax limits particle diversity '
                     'to reveal-order and image-sampling noise'
                 )
+        if self.smc_particles <= 1 and self.smc_shared_image:
+            print('[smc] smc_shared_image ignored with a single particle')
+            self.smc_shared_image = False
         self.smc_resamples = 0
         self.smc_phase2_steps = 0
         self.best_step_counter = {}
@@ -2721,6 +3003,8 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled_capped(EmuVLAModel):
         print('smc_action_temperature:', self.smc_action_temperature)
         print('smc_resample_interval:', self.smc_resample_interval)
         print('smc_weight_mode:', self.smc_weight_mode)
+        print('smc_blend_alpha:', self.smc_blend_alpha)
+        print('smc_shared_image:', self.smc_shared_image)
         print('debug_image:', self.debug_image)
         print('use_kv_cache:', self.use_kv_cache)
         print('remove_action_tail:', self.remove_action_tail)
@@ -2947,6 +3231,8 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled_capped(EmuVLAModel):
         smc_traj_tokens = None
         smc_state_prev = None
         smc_state_count = None
+        smc_pos_logprob = None
+        smc_pos_active = None
         smc_step_stats = {} if smc_active else None
 
         # Each phase has an independent enable flag and refresh cadence.
@@ -2966,15 +3252,18 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled_capped(EmuVLAModel):
                 if smc_active and not image_only and input_ids.shape[0] == 1:
                     # SR-SMC fork at phase-2 start: per-particle suffix state,
                     # shared read-only prefix KV via broadcast views (phase 1
-                    # stays single-trajectory).
+                    # stays single-trajectory).  In shared-image mode the KV
+                    # and mask stay batch-1; the denoiser broadcasts its own
+                    # per-step extended cache instead.
                     n_particles = self.smc_particles
                     input_ids = input_ids.repeat(n_particles, 1)
                     input_ids_gen = input_ids_gen.repeat(n_particles, 1)
-                    if kv_attention_mask is not None:
-                        kv_attention_mask = kv_attention_mask.expand(
-                            n_particles, *kv_attention_mask.shape[1:]
-                        )
-                    kv_cache = _expand_kv_cache_batch(kv_cache, n_particles)
+                    if not self.smc_shared_image:
+                        if kv_attention_mask is not None:
+                            kv_attention_mask = kv_attention_mask.expand(
+                                n_particles, *kv_attention_mask.shape[1:]
+                            )
+                        kv_cache = _expand_kv_cache_batch(kv_cache, n_particles)
                     smc_log_weights = torch.zeros(
                         n_particles,
                         device=self.device,
@@ -3073,6 +3362,7 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled_capped(EmuVLAModel):
                             remdm_loop_start_step=self.remdm_loop_start_step,
                             smc_stats=smc_step_stats,
                             smc_action_temperature=self.smc_action_temperature,
+                            smc_shared_image=self.smc_shared_image,
                             action_argmax=self.action_argmax,
                         )
 
@@ -3099,9 +3389,11 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled_capped(EmuVLAModel):
                     # collapse (Eq. 14) at the configured cadence.  'commit'
                     # accumulates confidence at commit time (Eq. 13); 'state'
                     # uses the potential ratio of the current committed-span
-                    # likelihood, so increments also carry re-scoring drift
-                    # of earlier commits.
-                    if self.smc_weight_mode == 'state':
+                    # likelihood; 'blend' mixes both so noisy early commit
+                    # scores can be tempered by later-context re-scoring.
+                    commit_inc = None
+                    state_inc = None
+                    if self.smc_weight_mode in ('state', 'blend'):
                         state_logprob = smc_step_stats.get('action_state_logprob')
                         state_count = smc_step_stats.get('action_state_count')
                         if state_logprob is not None:
@@ -3114,28 +3406,69 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled_capped(EmuVLAModel):
                                 if smc_state_prev is not None
                                 else torch.zeros_like(state_logprob)
                             )
-                            smc_log_weights += state_logprob - prev
+                            state_inc = state_logprob - prev
                             smc_state_prev = state_logprob
                         if state_count is not None:
                             smc_state_count = state_count.detach().to(
                                 device=smc_log_weights.device,
                                 dtype=smc_log_weights.dtype,
                             )
-                    else:
+                    if self.smc_weight_mode in ('commit', 'blend'):
                         smc_increment = smc_step_stats.get('action_commit_logprob')
                         smc_count = smc_step_stats.get('action_commit_count')
                         if smc_increment is not None:
-                            smc_increment = smc_increment.detach().to(
+                            commit_inc = smc_increment.detach().to(
                                 device=smc_log_weights.device,
                                 dtype=smc_log_weights.dtype,
                             )
-                            smc_log_weights += smc_increment
-                            smc_traj_logprob += smc_increment
+                            smc_traj_logprob += commit_inc
                         if smc_count is not None:
                             smc_traj_tokens += smc_count.detach().to(
                                 device=smc_traj_tokens.device,
                                 dtype=smc_traj_tokens.dtype,
                             )
+                    if self.smc_weight_mode == 'commit':
+                        if commit_inc is not None:
+                            smc_log_weights += commit_inc
+                    elif self.smc_weight_mode == 'state':
+                        if state_inc is not None:
+                            smc_log_weights += state_inc
+                    elif self.smc_weight_mode == 'latest':
+                        # Swap ledger: each position carries its most recent
+                        # commit-time confidence; remask (or EOA-span
+                        # shrink) debits the old value, re-commit credits
+                        # the fresh one.
+                        span_mask = smc_step_stats.get('action_span_mask')
+                        token_logprob = smc_step_stats.get('action_token_logprob')
+                        if span_mask is not None and token_logprob is not None:
+                            span_mask = span_mask.detach()
+                            token_logprob = token_logprob.detach().to(
+                                device=smc_log_weights.device,
+                                dtype=smc_log_weights.dtype,
+                            )
+                            if smc_pos_logprob is None:
+                                smc_pos_logprob = torch.zeros_like(token_logprob)
+                                smc_pos_active = torch.zeros_like(span_mask)
+                            newly_credit = span_mask & ~smc_pos_active
+                            newly_removed = smc_pos_active & ~span_mask
+                            zeros = torch.zeros_like(token_logprob)
+                            smc_log_weights += (
+                                torch.where(newly_credit, token_logprob, zeros).sum(-1)
+                                - torch.where(newly_removed, smc_pos_logprob, zeros).sum(-1)
+                            )
+                            smc_pos_logprob = torch.where(
+                                newly_credit, token_logprob, smc_pos_logprob
+                            )
+                            smc_pos_logprob = torch.where(
+                                newly_removed, zeros, smc_pos_logprob
+                            )
+                            smc_pos_active = span_mask.clone()
+                    else:
+                        alpha = self.smc_blend_alpha
+                        if commit_inc is not None:
+                            smc_log_weights += alpha * commit_inc
+                        if state_inc is not None:
+                            smc_log_weights += (1.0 - alpha) * state_inc
                     self.smc_phase2_steps += 1
                     if (
                         step < total_steps - 1
@@ -3155,6 +3488,9 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled_capped(EmuVLAModel):
                                 smc_state_prev = smc_state_prev[ancestor_idx]
                             if smc_state_count is not None:
                                 smc_state_count = smc_state_count[ancestor_idx]
+                            if smc_pos_logprob is not None:
+                                smc_pos_logprob = smc_pos_logprob[ancestor_idx]
+                                smc_pos_active = smc_pos_active[ancestor_idx]
                             smc_log_weights.zero_()
                             self.smc_resamples += 1
 
@@ -3192,16 +3528,27 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled_capped(EmuVLAModel):
             ):
                 # Final SR-SMC selection: length-fair mean confidence over
                 # the executed span.  'state' scores the FINAL context's
-                # assessment of the whole committed action; 'commit' uses
-                # the accumulated commit-time trajectory confidence.
-                if (
-                    self.smc_weight_mode == 'state'
-                    and smc_state_prev is not None
-                    and smc_state_count is not None
+                # assessment; 'commit' the accumulated commit-time trajectory;
+                # 'blend' mixes both means.
+                commit_scores = smc_traj_logprob / smc_traj_tokens.clamp_min(1.0)
+                state_scores = None
+                if smc_state_prev is not None and smc_state_count is not None:
+                    state_scores = smc_state_prev / smc_state_count.clamp_min(1.0)
+                if self.smc_weight_mode == 'state' and state_scores is not None:
+                    smc_scores = state_scores
+                elif self.smc_weight_mode == 'blend' and state_scores is not None:
+                    alpha = self.smc_blend_alpha
+                    smc_scores = alpha * commit_scores + (1.0 - alpha) * state_scores
+                elif (
+                    self.smc_weight_mode == 'latest'
+                    and smc_pos_logprob is not None
                 ):
-                    smc_scores = smc_state_prev / smc_state_count.clamp_min(1.0)
+                    # Mean latest-commit confidence of the current composition.
+                    smc_scores = smc_pos_logprob.sum(-1) / smc_pos_active.sum(
+                        -1
+                    ).float().clamp_min(1.0)
                 else:
-                    smc_scores = smc_traj_logprob / smc_traj_tokens.clamp_min(1.0)
+                    smc_scores = commit_scores
                 best_particle = int(torch.argmax(smc_scores).item())
                 outputs = sampled_ids[best_particle:best_particle + 1]
             else:

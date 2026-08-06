@@ -499,15 +499,40 @@ def parser_args():
     parser.add_argument(
         "--smc_weight_mode",
         default="commit",
-        choices=["commit", "state"],
+        choices=["commit", "state", "blend", "latest"],
         help=(
             "SMC importance-weight source. 'commit' accumulates token "
             "confidence at commit time (SR-SMC Eq. 13). 'state' uses the "
             "potential ratio of the model's CURRENT likelihood of all "
-            "committed executed-span action tokens, so weights also track "
-            "re-scoring drift of earlier commits as context fills in "
-            "(strictly generalizes 'commit'; same compute, no extra "
-            "forwards)."
+            "committed executed-span action tokens. 'blend' mixes both "
+            "(see --smc_blend_alpha). 'latest' keeps a per-position swap "
+            "ledger: remask debits the old commit confidence and re-commit "
+            "credits the fresh one, so repairs replace history instead of "
+            "accumulating. Same compute for all."
+        ),
+    )
+    parser.add_argument(
+        "--smc_blend_alpha",
+        default=0.5,
+        type=float,
+        help=(
+            "Weight of the commit-time component in --smc_weight_mode blend "
+            "(in [0, 1]; 1.0 behaves like 'commit', 0.0 like 'state')."
+        ),
+    )
+    parser.add_argument(
+        "--smc_shared_image",
+        action="store_true",
+        help=(
+            "Share one future-image denoise trajectory across all SMC "
+            "particles and batch only the [BOA + action] rows per particle. "
+            "Semantically valid because the blockwise mask never lets image "
+            "queries attend action keys, so the image denoise is "
+            "action-independent; per-particle image divergence in the "
+            "default mode is pure RNG noise. Cuts the phase-2 batched work "
+            "from 817xN rows to 747 + 70xN and removes the 'image luck' "
+            "confound from cross-particle weights. Requires the prefix KV "
+            "cache."
         ),
     )
     parser.add_argument(
@@ -609,6 +634,12 @@ def parser_args():
         parser.error("--smc_resample_threshold must be in (0, 1]")
     if args.smc_resample_interval < 1:
         parser.error("--smc_resample_interval must be >= 1")
+    if args.smc_shared_image and not smc_requested:
+        parser.error("--smc_shared_image requires --smc_particles > 1")
+    if args.smc_shared_image and args.disable_kv_cache:
+        parser.error("--smc_shared_image requires the prefix KV cache")
+    if not 0.0 <= args.smc_blend_alpha <= 1.0:
+        parser.error("--smc_blend_alpha must be in [0, 1]")
     if (
         not math.isfinite(args.smc_action_temperature)
         or args.smc_action_temperature <= 0.0
@@ -705,6 +736,8 @@ def main():
             smc_action_temperature=args.smc_action_temperature,
             smc_resample_interval=args.smc_resample_interval,
             smc_weight_mode=args.smc_weight_mode,
+            smc_blend_alpha=args.smc_blend_alpha,
+            smc_shared_image=args.smc_shared_image,
             debug_image=args.debug_image,
             use_vote_ensemble=args.use_vote_ensemble,
             ensemble_mode=args.ensemble_mode,
@@ -866,6 +899,8 @@ def main():
                 "smc_action_temperature": float(model.smc_action_temperature),
                 "smc_resample_interval": int(model.smc_resample_interval),
                 "smc_weight_mode": str(model.smc_weight_mode),
+                "smc_blend_alpha": float(model.smc_blend_alpha),
+                "smc_shared_image": bool(model.smc_shared_image),
                 "smc_resamples": smc_resamples,
                 "smc_phase2_steps": smc_phase2_steps,
             })
