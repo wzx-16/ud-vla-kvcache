@@ -690,6 +690,32 @@ def parser_args():
         ),
     )
     parser.add_argument(
+        "--smc_hole_debit",
+        default="recommit",
+        choices=["recommit", "remask"],
+        help=(
+            "smc_weight_mode=latest only: when a remasked token's old commit "
+            "confidence leaves the particle weight. 'recommit' holds it "
+            "until the slot re-commits (atomic swap; holes carry their "
+            "liability); 'remask' debits immediately (removal of a bad "
+            "token counts as an instant improvement). Final selection is "
+            "identical; only intermediate resampling weights differ."
+        ),
+    )
+    parser.add_argument(
+        "--smc_shared_image",
+        action="store_true",
+        help=(
+            "Share one future-image denoise trajectory across all SMC "
+            "particles and batch only the [BOA + action] rows per particle. "
+            "Semantically valid because the blockwise mask never lets image "
+            "queries attend action keys, so the image denoise is "
+            "action-independent. Uses the full-prefix KV cache (verified "
+            "equal to no-cache) and cuts the phase-2 batched work from "
+            "817xN rows to 747 + 70xN. Requires the prefix KV cache."
+        ),
+    )
+    parser.add_argument(
         "--offload_vision_tokenizer",
         action="store_true",
         help=(
@@ -787,6 +813,10 @@ def parser_args():
         parser.error("--smc_resample_interval must be >= 1")
     if not 0.0 <= args.smc_blend_alpha <= 1.0:
         parser.error("--smc_blend_alpha must be in [0, 1]")
+    if args.smc_shared_image and args.smc_particles <= 1:
+        parser.error("--smc_shared_image requires --smc_particles > 1")
+    if args.smc_shared_image and args.disable_kv_cache:
+        parser.error("--smc_shared_image requires the prefix KV cache")
     if (
         not math.isfinite(args.smc_action_temperature)
         or args.smc_action_temperature <= 0.0
@@ -909,6 +939,8 @@ def main():
             smc_resample_interval=args.smc_resample_interval,
             smc_weight_mode=args.smc_weight_mode,
             smc_blend_alpha=args.smc_blend_alpha,
+            smc_hole_debit=args.smc_hole_debit,
+            smc_shared_image=args.smc_shared_image,
             offload_vision_tokenizer=args.offload_vision_tokenizer,
             use_kv_cache=not args.disable_kv_cache,
             action_tokenizer=args.action_tokenizer,
@@ -1044,6 +1076,8 @@ def main():
             "smc_resample_interval": int(model.smc_resample_interval),
             "smc_weight_mode": str(model.smc_weight_mode),
             "smc_blend_alpha": float(model.smc_blend_alpha),
+            "smc_hole_debit": str(model.smc_hole_debit),
+            "smc_shared_image": bool(model.smc_shared_image),
             "smc_resamples": int(model.smc_resamples),
             "smc_phase2_steps": int(model.smc_phase2_steps),
         })

@@ -521,6 +521,19 @@ def parser_args():
         ),
     )
     parser.add_argument(
+        "--smc_hole_debit",
+        default="recommit",
+        choices=["recommit", "remask"],
+        help=(
+            "smc_weight_mode=latest only: when a remasked token's old commit "
+            "confidence leaves the particle weight. 'recommit' holds it "
+            "until the slot re-commits (atomic swap; holes carry their "
+            "liability); 'remask' debits immediately (removal of a bad "
+            "token counts as an instant improvement). Final selection is "
+            "identical; only intermediate resampling weights differ."
+        ),
+    )
+    parser.add_argument(
         "--smc_shared_image",
         action="store_true",
         help=(
@@ -737,6 +750,7 @@ def main():
             smc_resample_interval=args.smc_resample_interval,
             smc_weight_mode=args.smc_weight_mode,
             smc_blend_alpha=args.smc_blend_alpha,
+            smc_hole_debit=args.smc_hole_debit,
             smc_shared_image=args.smc_shared_image,
             debug_image=args.debug_image,
             use_vote_ensemble=args.use_vote_ensemble,
@@ -900,6 +914,7 @@ def main():
                 "smc_resample_interval": int(model.smc_resample_interval),
                 "smc_weight_mode": str(model.smc_weight_mode),
                 "smc_blend_alpha": float(model.smc_blend_alpha),
+                "smc_hole_debit": str(model.smc_hole_debit),
                 "smc_shared_image": bool(model.smc_shared_image),
                 "smc_resamples": smc_resamples,
                 "smc_phase2_steps": smc_phase2_steps,

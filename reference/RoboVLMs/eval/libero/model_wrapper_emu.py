@@ -2043,6 +2043,8 @@ def _denoise_phase2_shared_image(
         smc_stats['action_state_count'] = committed_span.sum(dim=-1)
         # Per-position materials for the 'latest' swap ledger.
         smc_stats['action_span_mask'] = committed_span
+        smc_stats['action_new_commit_mask'] = newly_committed
+        smc_stats['action_committed_mask'] = act_committed
         smc_stats['action_token_logprob'] = torch.log(
             clean_act_probs.float().clamp_min(1e-20)
         )
@@ -2427,6 +2429,8 @@ def denoise_2phase_decoupled_capped(
             smc_stats['action_state_count'] = committed_span.sum(dim=-1)
             # Per-position materials for the 'latest' swap ledger.
             smc_stats['action_span_mask'] = committed_span
+            smc_stats['action_new_commit_mask'] = newly_committed
+            smc_stats['action_committed_mask'] = act_committed
             smc_stats['action_token_logprob'] = torch.log(
                 clean_candidate_probs[:, image_len + 1:].float().clamp_min(1e-20)
             )
@@ -2917,6 +2921,9 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled_capped(EmuVLAModel):
         self.smc_weight_mode = str(kwargs.get('smc_weight_mode', 'commit'))
         self.smc_shared_image = bool(kwargs.get('smc_shared_image', False))
         self.smc_blend_alpha = float(kwargs.get('smc_blend_alpha', 0.5))
+        self.smc_hole_debit = str(kwargs.get('smc_hole_debit', 'recommit'))
+        if self.smc_hole_debit not in {'recommit', 'remask'}:
+            raise ValueError("smc_hole_debit must be 'recommit' or 'remask'")
         if self.smc_weight_mode not in {'commit', 'state', 'blend', 'latest'}:
             raise ValueError(
                 "smc_weight_mode must be 'commit', 'state', 'blend' or 'latest'"
@@ -3004,6 +3011,7 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled_capped(EmuVLAModel):
         print('smc_resample_interval:', self.smc_resample_interval)
         print('smc_weight_mode:', self.smc_weight_mode)
         print('smc_blend_alpha:', self.smc_blend_alpha)
+        print('smc_hole_debit:', self.smc_hole_debit)
         print('smc_shared_image:', self.smc_shared_image)
         print('debug_image:', self.debug_image)
         print('use_kv_cache:', self.use_kv_cache)
@@ -3434,14 +3442,24 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled_capped(EmuVLAModel):
                         if state_inc is not None:
                             smc_log_weights += state_inc
                     elif self.smc_weight_mode == 'latest':
-                        # Swap ledger: each position carries its most recent
-                        # commit-time confidence; remask (or EOA-span
-                        # shrink) debits the old value, re-commit credits
-                        # the fresh one.
+                        # Swap ledger.  smc_hole_debit picks when a remasked
+                        # token's old commit confidence leaves the weight:
+                        # 'recommit' holds it until the slot re-commits
+                        # (atomic new-old swap); 'remask' debits immediately.
+                        # EOA-span shrink always debits immediately.
                         span_mask = smc_step_stats.get('action_span_mask')
+                        new_commit = smc_step_stats.get('action_new_commit_mask')
+                        committed_mask = smc_step_stats.get('action_committed_mask')
                         token_logprob = smc_step_stats.get('action_token_logprob')
-                        if span_mask is not None and token_logprob is not None:
+                        if (
+                            span_mask is not None
+                            and new_commit is not None
+                            and committed_mask is not None
+                            and token_logprob is not None
+                        ):
                             span_mask = span_mask.detach()
+                            new_commit = new_commit.detach()
+                            committed_mask = committed_mask.detach()
                             token_logprob = token_logprob.detach().to(
                                 device=smc_log_weights.device,
                                 dtype=smc_log_weights.dtype,
@@ -3449,20 +3467,30 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled_capped(EmuVLAModel):
                             if smc_pos_logprob is None:
                                 smc_pos_logprob = torch.zeros_like(token_logprob)
                                 smc_pos_active = torch.zeros_like(span_mask)
-                            newly_credit = span_mask & ~smc_pos_active
-                            newly_removed = smc_pos_active & ~span_mask
+                            if self.smc_hole_debit == 'remask':
+                                removed = smc_pos_active & ~span_mask
+                            else:
+                                removed = (
+                                    smc_pos_active & committed_mask & ~span_mask
+                                )
                             zeros = torch.zeros_like(token_logprob)
                             smc_log_weights += (
-                                torch.where(newly_credit, token_logprob, zeros).sum(-1)
-                                - torch.where(newly_removed, smc_pos_logprob, zeros).sum(-1)
+                                torch.where(
+                                    new_commit,
+                                    token_logprob - smc_pos_logprob,
+                                    zeros,
+                                ).sum(-1)
+                                - torch.where(removed, smc_pos_logprob, zeros).sum(-1)
                             )
                             smc_pos_logprob = torch.where(
-                                newly_credit, token_logprob, smc_pos_logprob
+                                new_commit, token_logprob, smc_pos_logprob
                             )
                             smc_pos_logprob = torch.where(
-                                newly_removed, zeros, smc_pos_logprob
+                                removed, zeros, smc_pos_logprob
                             )
-                            smc_pos_active = span_mask.clone()
+                            smc_pos_active = (
+                                smc_pos_active | new_commit
+                            ) & ~removed
                     else:
                         alpha = self.smc_blend_alpha
                         if commit_inc is not None:
