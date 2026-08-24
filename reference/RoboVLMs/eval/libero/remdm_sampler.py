@@ -516,10 +516,148 @@ def loop_remask_positions(
     return remask
 
 
+def deferred_eoa_positions(
+    sampled_ids: torch.Tensor,
+    *,
+    eoa_token_id: int,
+    phase2_step: Optional[int],
+    defer_until_step: int,
+) -> torch.Tensor:
+    """Mark EOA candidates that must remain masked before a phase-2 gate.
+
+    ``defer_until_step == 0`` disables deferral.  Otherwise EOA candidates are
+    held masked while ``phase2_step < defer_until_step`` and are eligible for
+    normal confidence-ordered commitment starting at ``defer_until_step``.
+    The caller gives the returned mask strict priority inside its ordinary
+    mask quota.  This keeps deferred EOA candidates hidden without adding
+    masks beyond the configured reveal schedule.
+    """
+
+    if not isinstance(sampled_ids, torch.Tensor):
+        raise TypeError("sampled_ids must be a torch.Tensor")
+    if sampled_ids.dtype not in _INTEGER_DTYPES:
+        raise TypeError("sampled_ids must have an integer dtype")
+    if isinstance(eoa_token_id, bool) or not isinstance(eoa_token_id, int):
+        raise TypeError("eoa_token_id must be an integer")
+    if isinstance(defer_until_step, bool) or not isinstance(
+        defer_until_step, int
+    ):
+        raise TypeError("defer_until_step must be an integer")
+    if defer_until_step < 0:
+        raise ValueError("defer_until_step must be non-negative")
+    if phase2_step is not None:
+        if isinstance(phase2_step, bool) or not isinstance(phase2_step, int):
+            raise TypeError("phase2_step must be an integer or None")
+        if phase2_step < 0:
+            raise ValueError("phase2_step must be non-negative")
+
+    if (
+        defer_until_step == 0
+        or phase2_step is None
+        or phase2_step >= defer_until_step
+    ):
+        return torch.zeros_like(sampled_ids, dtype=torch.bool)
+    return sampled_ids.eq(eoa_token_id)
+
+
+def quota_preserving_forced_mask(
+    confidence: torch.Tensor,
+    mask_len: torch.Tensor,
+    forced_mask: torch.Tensor,
+) -> torch.Tensor:
+    """Select an exact mask quota while ranking forced positions first.
+
+    Positions marked by ``forced_mask`` are placed below every ordinary
+    position in the confidence ranking.  Forced positions use earliest-token
+    order while ordinary positions retain confidence order.  When the forced
+    count exceeds a row's quota, the earliest forced positions consume the
+    quota and the remaining forced positions cannot be retained without
+    schedule debt.
+
+    Args:
+        confidence: Floating-point ``[batch, tokens]`` reveal confidence;
+            lower values are masked first.
+        mask_len: Integer-valued scalar, ``[1, 1]``, ``[batch]``, or
+            ``[batch, 1]`` number of positions to mask per row.
+        forced_mask: Boolean tensor shaped like ``confidence``.
+
+    Returns:
+        Boolean tensor shaped like ``confidence`` with exactly ``mask_len``
+        masked positions in every row.
+    """
+
+    if not isinstance(confidence, torch.Tensor):
+        raise TypeError("confidence must be a torch.Tensor")
+    if confidence.ndim != 2:
+        raise ValueError("confidence must have shape [batch, tokens]")
+    if not confidence.is_floating_point():
+        raise TypeError("confidence must have a floating-point dtype")
+    if not isinstance(forced_mask, torch.Tensor):
+        raise TypeError("forced_mask must be a torch.Tensor")
+    if forced_mask.dtype != torch.bool:
+        raise TypeError("forced_mask must have boolean dtype")
+    if forced_mask.shape != confidence.shape:
+        raise ValueError("forced_mask must have the same shape as confidence")
+    if forced_mask.device != confidence.device:
+        raise ValueError("forced_mask must be on the same device as confidence")
+    if not isinstance(mask_len, torch.Tensor):
+        raise TypeError("mask_len must be a torch.Tensor")
+    if mask_len.device != confidence.device:
+        raise ValueError("mask_len must be on the same device as confidence")
+    # The production caller constructs and clamps mask_len on-device.  Keep
+    # the stronger value checks for CPU/direct use, but avoid synchronizing a
+    # CUDA stream merely to turn validation tensors into Python booleans.
+    validate_mask_values = mask_len.device.type == "cpu"
+    if mask_len.is_floating_point() and validate_mask_values:
+        if not bool(torch.isfinite(mask_len).all().item()):
+            raise ValueError("mask_len must be finite")
+        if not bool(mask_len.eq(mask_len.floor()).all().item()):
+            raise ValueError("mask_len must contain integer values")
+
+    batch_size, token_count = confidence.shape
+    lengths = mask_len.reshape(-1)
+    if lengths.numel() == 1:
+        lengths = lengths.expand(batch_size)
+    elif lengths.numel() != batch_size:
+        raise ValueError("mask_len must be scalar or provide one value per row")
+    lengths = lengths.to(dtype=torch.long)
+    if validate_mask_values and bool(
+        ((lengths < 0) | (lengths > token_count)).any().item()
+    ):
+        raise ValueError("mask_len values must be in [0, token_count]")
+
+    if token_count == 0:
+        return torch.zeros_like(forced_mask)
+
+    # Convert confidence into unique within-row ranks, then prepend a binary
+    # group priority.  Forced ranks [0, L) use token order so an infeasible
+    # quota protects the earliest possible boundary; ordinary ranks [L, 2L)
+    # preserve confidence order.  This avoids finite sentinels and tie bugs.
+    confidence_order = torch.argsort(confidence, dim=-1)
+    confidence_rank = torch.empty_like(confidence_order)
+    ordinal = torch.arange(token_count, device=confidence.device).expand(
+        batch_size, -1
+    )
+    confidence_rank.scatter_(1, confidence_order, ordinal)
+    priority_rank = torch.where(
+        forced_mask,
+        ordinal,
+        confidence_rank + token_count,
+    )
+    priority_order = torch.argsort(priority_rank, dim=-1)
+
+    selected_in_order = ordinal < lengths.unsqueeze(1)
+    masking = torch.zeros_like(forced_mask)
+    masking.scatter_(1, priority_order, selected_in_order)
+    return masking
+
+
 __all__ = [
     "ReMDMCoefficients",
     "ReMDMStepOutput",
+    "deferred_eoa_positions",
     "loop_remask_positions",
+    "quota_preserving_forced_mask",
     "remdm_coefficients",
     "remdm_step",
 ]

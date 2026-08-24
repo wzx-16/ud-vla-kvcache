@@ -190,6 +190,7 @@ def evaluate_policy(
     diverse_inst=False,
     calvin_conf_path=None,
     save_gifs=False,
+    sequence_indices=None,
 ):
     """Run this function to evaluate a model on the CALVIN challenge."""
     conf_dir = _resolve_calvin_conf_path(calvin_conf_path)
@@ -216,15 +217,18 @@ def evaluate_policy(
     eval_sequences = eval_sequences[:NUM_SEQUENCES]
     # if DEBUG_SEQ_INDICES:
     #     eval_sequences = [seq for i, seq in enumerate(eval_sequences) if i in DEBUG_SEQ_INDICES]
-    eval_sequences = eval_sequences[rank::world_size]
+    indexed_sequences = list(enumerate(eval_sequences))
+    if sequence_indices is not None:
+        keep = {int(i) for i in sequence_indices}
+        indexed_sequences = [p for p in indexed_sequences if p[0] in keep]
+    indexed_sequences = indexed_sequences[rank::world_size]
     results = []
 
     if not debug:
-        eval_sequences = tqdm(eval_sequences, position=0, leave=True)
+        indexed_sequences = tqdm(indexed_sequences, position=0, leave=True)
 
-    sequence_i = rank
     local_i = 0
-    for initial_state, eval_sequence in eval_sequences:
+    for sequence_i, (initial_state, eval_sequence) in indexed_sequences:
         result = evaluate_sequence(
             env,
             model,
@@ -246,11 +250,10 @@ def evaluate_policy(
                 line = f"{local_i}/{NUM_SEQUENCES}: "
                 for sr in success_list:
                     line += f"{sr:.3f} | "
-                sequence_i += world_size
                 local_i += 1
                 line += "\n"
                 f.write(line)
-            eval_sequences.set_description(
+            indexed_sequences.set_description(
                 " ".join(
                     [
                         f"{i + 1}/5 : {v * 100:.1f}% |"
@@ -440,6 +443,8 @@ def rollout(
     else:
         lang_annotation = val_annotations[subtask][0]
     model.reset()  # 清空历史状态、动作历史。  每一个task都需要重新缓存！ 
+    if hasattr(model, "set_episode_info"):
+        model.set_episode_info(sequence_i, subtask_i, subtask)
     start_info = env.get_info()
     # from time import time
     # print("EP_LEN:",EP_LEN)
@@ -534,6 +539,16 @@ def parser_args():
         help="Save rollout GIFs to the evaluation result directory without enabling debug mode.",
     )
     parser.add_argument(
+        "--log_particle_stats",
+        action="store_true",
+        help=(
+            "Write per-chunk per-particle diagnostics (selection score, "
+            "FAST-decoded motion magnitude, gripper pattern, EOA presence) "
+            "to particle_stats_rank{r}.jsonl in the eval log dir. "
+            "Observation-only; sampling behavior is unchanged."
+        ),
+    )
+    parser.add_argument(
         "--debug_image",
         action="store_true",
         help="Alias for --save_gifs.",
@@ -568,6 +583,18 @@ def parser_args():
                  "custom reveals ceil(70/T) tokens/step early then one fewer late, sized to the "
                  "phase-2 step count T = steps - image_steps_phase1 (2/step x30 then 1/step x10 at T=40). "
                  "pow with K<1 (e.g. pow0.5, pow0.75) front-loads reveals to match FAST's low->high frequency token order.")
+    parser.add_argument(
+        "--defer_eoa_until_phase2_step",
+        default=0,
+        type=int,
+        help=(
+            "Prioritize sampled EOA candidates inside the existing action "
+            "mask quota while phase2_step < N, then allow normal EOA "
+            "commitment starting at step N. This does not add schedule debt. "
+            "0 disables deferral; use a short gate such as 5-8 (recommended: "
+            "8) and keep N away from SMC resampling boundaries."
+        ),
+    )
     parser.add_argument(
         "--remdm_strategy",
         default="none",
@@ -610,6 +637,26 @@ def parser_args():
         default=1.0,
         type=float,
         help="Positive logits temperature for phase-2 action candidates.",
+    )
+    parser.add_argument(
+        "--remdm_temperature_end",
+        default=None,
+        type=float,
+        help=(
+            "Anneal the phase-2 action logits temperature from "
+            "--remdm_temperature down (or up) to this value across phase-2 "
+            "steps. Unset keeps the constant-temperature behavior. With "
+            "--remdm_temperature_anneal step (default) the switch happens at "
+            "the frozen tail (phase2_steps - remdm_loop_tail_freeze): explore "
+            "while the loop can still repair commits, sharpen once commits "
+            "are final. 'linear' ramps evenly across all phase-2 steps."
+        ),
+    )
+    parser.add_argument(
+        "--remdm_temperature_anneal",
+        default="step",
+        choices=["step", "linear"],
+        help="Schedule shape used by --remdm_temperature_end.",
     )
     parser.add_argument(
         "--action_argmax",
@@ -726,6 +773,76 @@ def parser_args():
         ),
     )
     parser.add_argument(
+        "--smc_select_mode",
+        default="argmax",
+        choices=["argmax", "sample"],
+        help=(
+            "Final particle readout. 'argmax' executes the max-score particle "
+            "(mode-seeking; repeated visits to the same state retry the same "
+            "chunk). 'sample' draws from a truncated softmax over particle "
+            "scores (the statistically correct SMC readout), so retries "
+            "execute decorrelated feasible attempts."
+        ),
+    )
+    parser.add_argument(
+        "--smc_select_temperature",
+        default=0.1,
+        type=float,
+        help=(
+            "Softmax temperature over mean per-token log-confidence scores "
+            "for --smc_select_mode sample; ->0 recovers argmax."
+        ),
+    )
+    parser.add_argument(
+        "--smc_select_floor",
+        default=0.15,
+        type=float,
+        help=(
+            "Feasibility floor for sampled selection: only particles within "
+            "this many nats/token of the leader can be drawn."
+        ),
+    )
+    parser.add_argument(
+        "--smc_rejuvenate",
+        default="off",
+        choices=["off", "lowconf", "coarse"],
+        help=(
+            "Resample-move rejuvenation: after ancestor resampling, remask "
+            "committed action tokens on duplicate clones (one pristine copy "
+            "per unique ancestor is kept) so duplicates re-decode "
+            "independently instead of staying exact copies. 'lowconf' "
+            "remasks the lowest-confidence committed tokens, 'coarse' the "
+            "earliest (FAST low-frequency) ones, re-sampling the coarse "
+            "trajectory."
+        ),
+    )
+    parser.add_argument(
+        "--smc_rejuvenate_tokens",
+        default=12,
+        type=int,
+        help="Committed action tokens remasked per duplicate clone (>= 1).",
+    )
+    parser.add_argument(
+        "--smc_rejuvenate_commit_cap",
+        default=4,
+        type=int,
+        help=(
+            "Per-step commit cap for rejuvenated rows so the remasked "
+            "backlog amortizes over the remaining steps instead of "
+            "bulk-committing (schedule-debt guard)."
+        ),
+    )
+    parser.add_argument(
+        "--sequence_indices",
+        default=None,
+        type=str,
+        help=(
+            "Evaluate only these original sequence indices: a comma-separated "
+            "list or a path to a JSON list (e.g. the hard set). GIF names, "
+            "logs and results keep the original indices."
+        ),
+    )
+    parser.add_argument(
         "--use_dllm_cache",
         action="store_true",
         help="Deprecated compatibility alias for --use_dllm_cache_phase2.",
@@ -774,6 +891,20 @@ def parser_args():
             "dLLM cache flags require --dis_i2a_2phase_decoupled"
         )
     remdm_requested = args.remdm_strategy != "none"
+    if args.defer_eoa_until_phase2_step < 0:
+        parser.error("--defer_eoa_until_phase2_step must be >= 0")
+    if args.defer_eoa_until_phase2_step > 0:
+        if not args.dis_i2a_2phase_decoupled:
+            parser.error(
+                "--defer_eoa_until_phase2_step requires "
+                "--dis_i2a_2phase_decoupled"
+            )
+        phase2_steps = args.steps - args.image_steps_phase1
+        if not 0 < args.defer_eoa_until_phase2_step < phase2_steps:
+            parser.error(
+                "--defer_eoa_until_phase2_step must be smaller than the "
+                "positive phase-2 step count (--steps - --image_steps_phase1)"
+            )
     if remdm_requested and not args.dis_i2a_2phase_decoupled:
         parser.error("--remdm_strategy requires --dis_i2a_2phase_decoupled")
     if args.action_argmax and not args.dis_i2a_2phase_decoupled:
@@ -794,6 +925,14 @@ def parser_args():
         parser.error("--remdm_loop_start_step must be >= 0")
     if not math.isfinite(args.remdm_temperature) or args.remdm_temperature <= 0.0:
         parser.error("--remdm_temperature must be finite and positive")
+    if args.remdm_temperature_end is not None:
+        if (
+            not math.isfinite(args.remdm_temperature_end)
+            or args.remdm_temperature_end <= 0.0
+        ):
+            parser.error("--remdm_temperature_end must be finite and positive")
+        if not remdm_requested:
+            parser.error("--remdm_temperature_end requires --remdm_strategy loop")
     if args.smc_particles < 1:
         parser.error("--smc_particles must be >= 1")
     smc_requested = args.smc_particles > 1
@@ -811,6 +950,22 @@ def parser_args():
         parser.error("--smc_resample_threshold must be in (0, 1]")
     if args.smc_resample_interval < 1:
         parser.error("--smc_resample_interval must be >= 1")
+    if args.defer_eoa_until_phase2_step > 8:
+        logging.warning(
+            "A short EOA gate (5-8 phase-2 steps) is recommended; got N=%d.",
+            args.defer_eoa_until_phase2_step,
+        )
+    if (
+        smc_requested
+        and args.defer_eoa_until_phase2_step > 0
+        and args.defer_eoa_until_phase2_step % args.smc_resample_interval == 0
+    ):
+        logging.warning(
+            "EOA gate N=%d unlocks immediately after an SMC resampling "
+            "boundary; choose a smaller gate away from multiples of %d.",
+            args.defer_eoa_until_phase2_step,
+            args.smc_resample_interval,
+        )
     if not 0.0 <= args.smc_blend_alpha <= 1.0:
         parser.error("--smc_blend_alpha must be in [0, 1]")
     if args.smc_shared_image and args.smc_particles <= 1:
@@ -822,6 +977,21 @@ def parser_args():
         or args.smc_action_temperature <= 0.0
     ):
         parser.error("--smc_action_temperature must be finite and positive")
+    if args.smc_select_mode == "sample" and not smc_requested:
+        parser.error("--smc_select_mode sample requires --smc_particles > 1")
+    if (
+        not math.isfinite(args.smc_select_temperature)
+        or args.smc_select_temperature <= 0.0
+    ):
+        parser.error("--smc_select_temperature must be finite and positive")
+    if not math.isfinite(args.smc_select_floor) or args.smc_select_floor < 0.0:
+        parser.error("--smc_select_floor must be finite and >= 0")
+    if args.smc_rejuvenate != "off" and not smc_requested:
+        parser.error("--smc_rejuvenate requires --smc_particles > 1")
+    if args.smc_rejuvenate_tokens < 1:
+        parser.error("--smc_rejuvenate_tokens must be >= 1")
+    if args.smc_rejuvenate_commit_cap < 1:
+        parser.error("--smc_rejuvenate_commit_cap must be >= 1")
     if (
         args.dis_i2a_2phase_decoupled
         and args.action_noise_schedule == "custom"
@@ -927,8 +1097,11 @@ def main():
             steps=args.steps,
             image_steps_phase1=args.image_steps_phase1,
             action_noise_schedule=args.action_noise_schedule,
+            defer_eoa_until_phase2_step=args.defer_eoa_until_phase2_step,
             remdm_strategy=args.remdm_strategy,
             remdm_temperature=args.remdm_temperature,
+            remdm_temperature_end=args.remdm_temperature_end,
+            remdm_temperature_anneal=args.remdm_temperature_anneal,
             remdm_loop_k=args.remdm_loop_k,
             remdm_loop_tail_freeze=args.remdm_loop_tail_freeze,
             remdm_loop_start_step=args.remdm_loop_start_step,
@@ -941,7 +1114,20 @@ def main():
             smc_blend_alpha=args.smc_blend_alpha,
             smc_hole_debit=args.smc_hole_debit,
             smc_shared_image=args.smc_shared_image,
+            smc_select_mode=args.smc_select_mode,
+            smc_select_temperature=args.smc_select_temperature,
+            smc_select_floor=args.smc_select_floor,
+            smc_rejuvenate=args.smc_rejuvenate,
+            smc_rejuvenate_tokens=args.smc_rejuvenate_tokens,
+            smc_rejuvenate_commit_cap=args.smc_rejuvenate_commit_cap,
             offload_vision_tokenizer=args.offload_vision_tokenizer,
+            particle_stats_path=(
+                os.path.join(
+                    eval_log_dir, f"particle_stats_rank{args.rank}.jsonl"
+                )
+                if args.log_particle_stats
+                else None
+            ),
             use_kv_cache=not args.disable_kv_cache,
             action_tokenizer=args.action_tokenizer,
             use_dllm_cache=args.use_dllm_cache,
@@ -977,6 +1163,18 @@ def main():
             }
             json.dump(_info, f, indent=2)
 
+    sequence_indices = None
+    if args.sequence_indices:
+        if args.sequence_indices.endswith(".json"):
+            with open(args.sequence_indices) as f:
+                sequence_indices = [int(i) for i in json.load(f)]
+        else:
+            sequence_indices = [
+                int(tok)
+                for tok in args.sequence_indices.split(",")
+                if tok.strip()
+            ]
+
     results = evaluate_policy(
         args.rank,
         args.world_size,
@@ -988,13 +1186,20 @@ def main():
         diverse_inst=args.diverse_inst,
         calvin_conf_path=args.calvin_conf_path,
         save_gifs=args.save_gifs or args.debug_image,
+        sequence_indices=sequence_indices,
     )
 
     # gather results
     with open("configs/data/calvin/eval_sequences.json", "r") as f:
         eval_sequences = json.load(f)
     eval_sequences = eval_sequences[:NUM_SEQUENCES]
-    eval_sequences = eval_sequences[args.rank :: args.world_size]
+    indexed_sequences = list(enumerate(eval_sequences))
+    if sequence_indices is not None:
+        keep = {int(i) for i in sequence_indices}
+        indexed_sequences = [p for p in indexed_sequences if p[0] in keep]
+    eval_sequences = [
+        seq for _, seq in indexed_sequences[args.rank :: args.world_size]
+    ]
     print_and_save(results, eval_sequences, result_path, None)
     
     if len(model.inference_time) > 0:
@@ -1054,8 +1259,25 @@ def main():
         )
     if hasattr(model, "remdm_strategy"):
         speed_info.update({
+            "steps": int(model.steps),
+            "image_steps_phase1": int(model.image_steps_phase1),
+            "action_noise_schedule": str(model.action_noise_schedule),
+            "defer_eoa_until_phase2_step": int(
+                model.defer_eoa_until_phase2_step
+            ),
+            "eoa_deferral_mode": str(model.eoa_deferral_mode),
+            "eoa_commitments_deferred": int(model.eoa_commitments_deferred),
+            "eoa_defer_quota_overflows": int(
+                model.eoa_defer_quota_overflows
+            ),
             "remdm_strategy": str(model.remdm_strategy),
             "remdm_temperature": float(model.remdm_temperature),
+            "remdm_temperature_end": (
+                None
+                if model.remdm_temperature_end is None
+                else float(model.remdm_temperature_end)
+            ),
+            "remdm_temperature_anneal": str(model.remdm_temperature_anneal),
             "remdm_loop_k": int(model.remdm_loop_k),
             "remdm_loop_tail_freeze": int(model.remdm_loop_tail_freeze),
             "remdm_loop_start_step": int(model.remdm_loop_start_step),
@@ -1068,6 +1290,11 @@ def main():
             model.remdm_remasks,
             model.remdm_unmasks,
         )
+        print(
+            "EOA commitments deferred/quota overflows:",
+            model.eoa_commitments_deferred,
+            model.eoa_defer_quota_overflows,
+        )
     if hasattr(model, "smc_particles"):
         speed_info.update({
             "smc_particles": int(model.smc_particles),
@@ -1078,6 +1305,14 @@ def main():
             "smc_blend_alpha": float(model.smc_blend_alpha),
             "smc_hole_debit": str(model.smc_hole_debit),
             "smc_shared_image": bool(model.smc_shared_image),
+            "smc_select_mode": str(model.smc_select_mode),
+            "smc_select_temperature": float(model.smc_select_temperature),
+            "smc_select_floor": float(model.smc_select_floor),
+            "smc_rejuvenate": str(model.smc_rejuvenate),
+            "smc_rejuvenate_tokens": int(model.smc_rejuvenate_tokens),
+            "smc_rejuvenate_commit_cap": int(model.smc_rejuvenate_commit_cap),
+            "smc_rejuvenation_events": int(model.smc_rejuvenation_events),
+            "smc_rejuvenated_tokens": int(model.smc_rejuvenated_tokens),
             "smc_resamples": int(model.smc_resamples),
             "smc_phase2_steps": int(model.smc_phase2_steps),
         })

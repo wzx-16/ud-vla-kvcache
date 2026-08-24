@@ -1844,6 +1844,31 @@ def _mask_schedule_alpha(noise_schedule, progress):
     return float((1.0 - mask_ratio).clamp(min=0.0, max=1.0).item())
 
 
+def _remdm_step_temperature(
+    remdm_temperature,
+    remdm_temperature_end,
+    remdm_temperature_anneal,
+    phase2_step,
+    phase2_total,
+    remdm_loop_tail_freeze,
+):
+    """Per-step action logits temperature; the base value when no anneal is set."""
+    if (
+        remdm_temperature_end is None
+        or phase2_step is None
+        or not phase2_total
+    ):
+        return remdm_temperature
+    if remdm_temperature_anneal == 'linear':
+        frac = phase2_step / max(phase2_total - 1, 1)
+        return remdm_temperature + (remdm_temperature_end - remdm_temperature) * frac
+    # 'step': base temperature while the loop can still repair commits, end
+    # temperature inside the frozen tail where commits are final.
+    if phase2_step >= phase2_total - remdm_loop_tail_freeze:
+        return remdm_temperature_end
+    return remdm_temperature
+
+
 def _denoise_phase2_shared_image(
     model,
     input_ids,
@@ -1866,6 +1891,8 @@ def _denoise_phase2_shared_image(
     action_noise_schedule,
     remdm_strategy,
     remdm_temperature,
+    remdm_temperature_end,
+    remdm_temperature_anneal,
     remdm_loop_k,
     remdm_loop_tail_freeze,
     remdm_loop_start_step,
@@ -1954,8 +1981,16 @@ def _denoise_phase2_shared_image(
     action_logits = act_logits_full[:, :act_len, :]
     if allowed_action_token_ids is not None:
         _restrict_logits_to_allowed_ids_(action_logits, allowed_action_token_ids)
-    if remdm_strategy != 'none' and remdm_temperature != 1.0:
-        action_logits.div_(remdm_temperature)
+    step_remdm_temperature = _remdm_step_temperature(
+        remdm_temperature,
+        remdm_temperature_end,
+        remdm_temperature_anneal,
+        phase2_step,
+        phase2_total,
+        remdm_loop_tail_freeze,
+    )
+    if remdm_strategy != 'none' and step_remdm_temperature != 1.0:
+        action_logits.div_(step_remdm_temperature)
     if smc_stats is not None and smc_action_temperature != 1.0:
         action_logits.div_(smc_action_temperature)
 
@@ -2098,6 +2133,8 @@ def denoise_2phase_decoupled_capped(
     remdm_strategy='none',
     remdm_eta=0.05,
     remdm_temperature=1.0,
+    remdm_temperature_end=None,
+    remdm_temperature_anneal='step',
     remdm_confidence=None,
     remdm_stats=None,
     remdm_loop_k=2,
@@ -2221,6 +2258,8 @@ def denoise_2phase_decoupled_capped(
                 action_noise_schedule,
                 remdm_strategy,
                 remdm_temperature,
+                remdm_temperature_end,
+                remdm_temperature_anneal,
                 remdm_loop_k,
                 remdm_loop_tail_freeze,
                 remdm_loop_start_step,
@@ -2258,8 +2297,16 @@ def denoise_2phase_decoupled_capped(
 
         # ReMDM temperature scaling is action-only; image sampling remains
         # identical to the original two-phase MaskGIT path.
-        if remdm_strategy != 'none' and remdm_temperature != 1.0:
-            logits[:, image_len + 1:, :].div_(remdm_temperature)
+        step_remdm_temperature = _remdm_step_temperature(
+            remdm_temperature,
+            remdm_temperature_end,
+            remdm_temperature_anneal,
+            phase2_step,
+            phase2_total,
+            remdm_loop_tail_freeze,
+        )
+        if remdm_strategy != 'none' and step_remdm_temperature != 1.0:
+            logits[:, image_len + 1:, :].div_(step_remdm_temperature)
         # SMC action tempering is likewise action-only and independent of the
         # ReMDM flag, so SMC-only runs can still control sampling sharpness.
         if smc_stats is not None and smc_action_temperature != 1.0:
@@ -2820,6 +2867,13 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled_capped(EmuVLAModel):
         self.remdm_strategy = kwargs.get('remdm_strategy', 'none')
         self.remdm_eta = float(kwargs.get('remdm_eta', 0.05))
         self.remdm_temperature = float(kwargs.get('remdm_temperature', 1.0))
+        _remdm_temp_end = kwargs.get('remdm_temperature_end', None)
+        self.remdm_temperature_end = (
+            None if _remdm_temp_end is None else float(_remdm_temp_end)
+        )
+        self.remdm_temperature_anneal = str(
+            kwargs.get('remdm_temperature_anneal', 'step')
+        )
         if self.remdm_strategy not in {'none', 'cap', 'rescale', 'confidence', 'loop'}:
             raise ValueError(
                 'remdm_strategy must be one of: none, cap, rescale, confidence, loop'
@@ -2851,6 +2905,22 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled_capped(EmuVLAModel):
             or self.remdm_temperature <= 0.0
         ):
             raise ValueError('remdm_temperature must be finite and positive')
+        if self.remdm_temperature_anneal not in {'step', 'linear'}:
+            raise ValueError(
+                "remdm_temperature_anneal must be 'step' or 'linear'"
+            )
+        if self.remdm_temperature_end is not None:
+            if (
+                not math.isfinite(self.remdm_temperature_end)
+                or self.remdm_temperature_end <= 0.0
+            ):
+                raise ValueError(
+                    'remdm_temperature_end must be finite and positive'
+                )
+            if self.remdm_strategy == 'none':
+                raise ValueError(
+                    "remdm_temperature_end requires remdm_strategy != 'none'"
+                )
         if self.remdm_strategy != 'none' and not (
             0 <= self.image_steps_phase1 < self.steps
         ):
@@ -3001,6 +3071,8 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled_capped(EmuVLAModel):
         print('remdm_strategy:', self.remdm_strategy)
         print('remdm_eta:', self.remdm_eta)
         print('remdm_temperature:', self.remdm_temperature)
+        print('remdm_temperature_end:', self.remdm_temperature_end)
+        print('remdm_temperature_anneal:', self.remdm_temperature_anneal)
         print('remdm_loop_k:', self.remdm_loop_k)
         print('remdm_loop_tail_freeze:', self.remdm_loop_tail_freeze)
         print('remdm_loop_start_step:', self.remdm_loop_start_step)
@@ -3363,6 +3435,8 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled_capped(EmuVLAModel):
                             remdm_strategy=self.remdm_strategy,
                             remdm_eta=self.remdm_eta,
                             remdm_temperature=self.remdm_temperature,
+                            remdm_temperature_end=self.remdm_temperature_end,
+                            remdm_temperature_anneal=self.remdm_temperature_anneal,
                             remdm_confidence=remdm_confidence,
                             remdm_stats=remdm_step_stats,
                             remdm_loop_k=self.remdm_loop_k,

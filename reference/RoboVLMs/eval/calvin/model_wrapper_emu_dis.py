@@ -55,7 +55,11 @@ import math
 
 # The ReMDM loop sampler is shared with the LIBERO evaluation.
 sys.path.append(str(Path(__file__).absolute().parents[1] / "libero"))
-from remdm_sampler import loop_remask_positions
+from remdm_sampler import (
+    deferred_eoa_positions,
+    loop_remask_positions,
+    quota_preserving_forced_mask,
+)
 # Self-rewarding SMC particle bookkeeping (arXiv:2602.01849).
 from smc_sampler import (
     smc_commit_log_prob,
@@ -882,12 +886,71 @@ class EmuVLAModel_i_ia_dis(EmuVLAModel):
         return action_pred
     
     
-def mask_by_random_topk(mask_len, probs, temperature=1.0, generator=None):
+def _mask_by_random_topk_impl(
+    mask_len,
+    probs,
+    temperature=1.0,
+    generator=None,
+    force_lowest_mask=None,
+    transition_stats=None,
+):
     confidence = log(probs) + temperature * gumbel_noise(probs, generator=generator)
     sorted_confidence = torch.sort(confidence, dim=-1).values
     cut_off = torch.gather(sorted_confidence, 1, mask_len.long())
-    masking = confidence < cut_off
+    baseline_masking = confidence < cut_off
+
+    if force_lowest_mask is None:
+        return baseline_masking
+    if not isinstance(force_lowest_mask, torch.Tensor):
+        raise TypeError("force_lowest_mask must be a torch.Tensor")
+    if force_lowest_mask.dtype != torch.bool:
+        raise TypeError("force_lowest_mask must have boolean dtype")
+    if force_lowest_mask.shape != probs.shape:
+        raise ValueError("force_lowest_mask must have the same shape as probs")
+    if force_lowest_mask.device != probs.device:
+        raise ValueError("force_lowest_mask must be on the same device as probs")
+    # Use the same Gumbel draw as the legacy path, but rank forced EOA
+    # candidates ahead of every ordinary mask candidate.  The pure helper
+    # selects exactly mask_len positions, so deferral displaces ordinary masks
+    # rather than adding schedule debt.
+    masking = quota_preserving_forced_mask(
+        confidence,
+        mask_len,
+        force_lowest_mask,
+    )
+    # Preserve the exact legacy result for SMC rows that sampled no EOA, even
+    # when another row in the same batch activates forced ranking.
+    forced_rows = force_lowest_mask.any(dim=-1, keepdim=True)
+    masking = torch.where(forced_rows, masking, baseline_masking)
+    if transition_stats is not None:
+        prevented_commit = force_lowest_mask & masking & ~baseline_masking
+        quota_overflow = force_lowest_mask & ~masking
+        transition_stats['eoa_deferred'] = (
+            transition_stats.get('eoa_deferred', 0) + prevented_commit.sum()
+        )
+        transition_stats['eoa_quota_overflow'] = (
+            transition_stats.get('eoa_quota_overflow', 0)
+            + quota_overflow.sum()
+        )
     return masking
+
+
+def mask_by_random_topk(
+    mask_len,
+    probs,
+    temperature=1.0,
+    generator=None,
+    force_lowest_mask=None,
+    transition_stats=None,
+):
+    return _mask_by_random_topk_impl(
+        mask_len,
+        probs,
+        temperature=temperature,
+        generator=generator,
+        force_lowest_mask=force_lowest_mask,
+        transition_stats=transition_stats,
+    )
 
 def denoise(
     model, 
@@ -2211,12 +2274,22 @@ class EmuVLAModel_i_ia_dis_2stage(EmuVLAModel):
         return action_pred
     
     
-def mask_by_random_topk(mask_len, probs, temperature=1.0, generator=None):
-    confidence = log(probs) + temperature * gumbel_noise(probs, generator=generator)
-    sorted_confidence = torch.sort(confidence, dim=-1).values
-    cut_off = torch.gather(sorted_confidence, 1, mask_len.long())
-    masking = confidence < cut_off
-    return masking
+def mask_by_random_topk(
+    mask_len,
+    probs,
+    temperature=1.0,
+    generator=None,
+    force_lowest_mask=None,
+    transition_stats=None,
+):
+    return _mask_by_random_topk_impl(
+        mask_len,
+        probs,
+        temperature=temperature,
+        generator=generator,
+        force_lowest_mask=force_lowest_mask,
+        transition_stats=transition_stats,
+    )
 
 
 def _restrict_logits_to_allowed_ids_(logits, allowed_token_ids):
@@ -2343,6 +2416,8 @@ def denoise_2phase_dllm_cached(
     image_only=False,
     action_noise_schedule=None,
     action_argmax=False,
+    defer_eoa_until_phase2_step=0,
+    transition_stats=None,
 ):
     """Run one approximate dLLM-cached CALVIN denoise iteration."""
     base = model.model
@@ -2361,11 +2436,15 @@ def denoise_2phase_dllm_cached(
     if kv_attention_mask is None:
         raise ValueError("dLLM cached steps require a precomputed suffix attention mask")
 
-    eoa_index_tuple = torch.where(input_ids_gen == 151845)
-    if len(eoa_index_tuple[1]) > 0:
-        eoa_index = int(eoa_index_tuple[1][0])
-        if eoa_index < seq_len - 1:
-            input_ids[:, -seq_len + eoa_index + 1:] = mask_token_id
+    if not _eoa_deferral_active(
+        phase2_step,
+        defer_eoa_until_phase2_step,
+    ):
+        eoa_index_tuple = torch.where(input_ids_gen == 151845)
+        if len(eoa_index_tuple[1]) > 0:
+            eoa_index = int(eoa_index_tuple[1][0])
+            if eoa_index < seq_len - 1:
+                input_ids[:, -seq_len + eoa_index + 1:] = mask_token_id
 
     bsz = input_ids.shape[0]
     gen_len = feature_cache.gen_len
@@ -2569,11 +2648,26 @@ def denoise_2phase_dllm_cached(
     if image_only:
         action_masking = torch.ones_like(unknown_map[:, image_len + 1:])
     else:
+        deferred_eoa = deferred_eoa_positions(
+            sampled_ids[:, image_len + 1:],
+            eoa_token_id=151845,
+            phase2_step=phase2_step,
+            defer_until_step=defer_eoa_until_phase2_step,
+        )
         action_masking = mask_by_random_topk(
             action_mask_len,
             selected_probs[:, image_len + 1:],
             action_temperature,
             generator=generator,
+            force_lowest_mask=(
+                deferred_eoa
+                if _eoa_deferral_active(
+                    phase2_step,
+                    defer_eoa_until_phase2_step,
+                )
+                else None
+            ),
+            transition_stats=transition_stats,
         )
 
     image_temperature = image_temperature * (1.0 - ratio)
@@ -2619,6 +2713,21 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled(EmuVLAModel):
         # which back-loads ~70% of the reveals into the last half of phase-2.
         self.action_noise_schedule=kwargs.get("action_noise_schedule","cosine")
         phase2_total=self.steps-self.image_steps_phase1
+        self.defer_eoa_until_phase2_step = int(
+            kwargs.get("defer_eoa_until_phase2_step", 0)
+        )
+        if self.defer_eoa_until_phase2_step < 0:
+            raise ValueError("defer_eoa_until_phase2_step must be >= 0")
+        if self.defer_eoa_until_phase2_step > 0 and not (
+            0 < self.defer_eoa_until_phase2_step < phase2_total
+        ):
+            raise ValueError(
+                "defer_eoa_until_phase2_step must be smaller than the "
+                "positive phase-2 step count"
+            )
+        self.eoa_deferral_mode = "quota_preserving_rank_v1"
+        self.eoa_commitments_deferred = 0
+        self.eoa_defer_quota_overflows = 0
         if self.action_noise_schedule=="custom":
             if phase2_total<=0:
                 raise ValueError(
@@ -2640,6 +2749,13 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled(EmuVLAModel):
         # lowest-confidence remask budget per step.
         self.remdm_strategy = kwargs.get("remdm_strategy", "none")
         self.remdm_temperature = float(kwargs.get("remdm_temperature", 1.0))
+        _remdm_temp_end = kwargs.get("remdm_temperature_end", None)
+        self.remdm_temperature_end = (
+            None if _remdm_temp_end is None else float(_remdm_temp_end)
+        )
+        self.remdm_temperature_anneal = str(
+            kwargs.get("remdm_temperature_anneal", "step")
+        )
         self.remdm_loop_k = int(kwargs.get("remdm_loop_k", 2))
         self.remdm_loop_tail_freeze = int(kwargs.get("remdm_loop_tail_freeze", 3))
         self.remdm_loop_start_step = int(kwargs.get("remdm_loop_start_step", 0))
@@ -2651,6 +2767,22 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled(EmuVLAModel):
             or self.remdm_temperature <= 0.0
         ):
             raise ValueError("remdm_temperature must be finite and positive")
+        if self.remdm_temperature_anneal not in {"step", "linear"}:
+            raise ValueError(
+                "remdm_temperature_anneal must be 'step' or 'linear'"
+            )
+        if self.remdm_temperature_end is not None:
+            if (
+                not math.isfinite(self.remdm_temperature_end)
+                or self.remdm_temperature_end <= 0.0
+            ):
+                raise ValueError(
+                    "remdm_temperature_end must be finite and positive"
+                )
+            if self.remdm_strategy == "none":
+                raise ValueError(
+                    "remdm_temperature_end requires remdm_strategy != 'none'"
+                )
         if self.remdm_loop_k < 1:
             raise ValueError("remdm_loop_k must be >= 1")
         if self.remdm_loop_tail_freeze < 1:
@@ -2728,6 +2860,16 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled(EmuVLAModel):
         self.smc_blend_alpha = float(kwargs.get("smc_blend_alpha", 0.5))
         self.smc_shared_image = bool(kwargs.get("smc_shared_image", False))
         self.smc_hole_debit = str(kwargs.get("smc_hole_debit", "recommit"))
+        self.smc_select_mode = str(kwargs.get("smc_select_mode", "argmax"))
+        self.smc_select_temperature = float(
+            kwargs.get("smc_select_temperature", 0.1)
+        )
+        self.smc_select_floor = float(kwargs.get("smc_select_floor", 0.15))
+        self.smc_rejuvenate = str(kwargs.get("smc_rejuvenate", "off"))
+        self.smc_rejuvenate_tokens = int(kwargs.get("smc_rejuvenate_tokens", 12))
+        self.smc_rejuvenate_commit_cap = int(
+            kwargs.get("smc_rejuvenate_commit_cap", 4)
+        )
         if self.smc_hole_debit not in {"recommit", "remask"}:
             raise ValueError("smc_hole_debit must be 'recommit' or 'remask'")
         if self.smc_weight_mode not in {"commit", "state", "blend", "latest"}:
@@ -2747,6 +2889,28 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled(EmuVLAModel):
             or self.smc_action_temperature <= 0.0
         ):
             raise ValueError("smc_action_temperature must be finite and positive")
+        if self.smc_select_mode not in {"argmax", "sample"}:
+            raise ValueError("smc_select_mode must be 'argmax' or 'sample'")
+        if (
+            not math.isfinite(self.smc_select_temperature)
+            or self.smc_select_temperature <= 0.0
+        ):
+            raise ValueError(
+                "smc_select_temperature must be finite and positive"
+            )
+        if (
+            not math.isfinite(self.smc_select_floor)
+            or self.smc_select_floor < 0.0
+        ):
+            raise ValueError("smc_select_floor must be finite and >= 0")
+        if self.smc_rejuvenate not in {"off", "lowconf", "coarse"}:
+            raise ValueError(
+                "smc_rejuvenate must be 'off', 'lowconf' or 'coarse'"
+            )
+        if self.smc_rejuvenate_tokens < 1:
+            raise ValueError("smc_rejuvenate_tokens must be >= 1")
+        if self.smc_rejuvenate_commit_cap < 1:
+            raise ValueError("smc_rejuvenate_commit_cap must be >= 1")
         if self.smc_particles > 1:
             if not 0 <= self.image_steps_phase1 < self.steps:
                 raise ValueError(
@@ -2773,6 +2937,8 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled(EmuVLAModel):
             self.smc_shared_image = False
         self.smc_resamples = 0
         self.smc_phase2_steps = 0
+        self.smc_rejuvenation_events = 0
+        self.smc_rejuvenated_tokens = 0
         # Park the ~0.6 GB vision tokenizer on CPU between the per-step encode
         # and the next env step; auto-enabled for particle runs where the
         # batched fp32 logits dominate the memory budget.
@@ -2802,8 +2968,15 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled(EmuVLAModel):
         print("self.image_steps_phase1:",self.image_steps_phase1)
         print("self.image_steps:",self.image_steps)
         print("action_noise_schedule:",self.action_noise_schedule)
+        print(
+            "defer_eoa_until_phase2_step:",
+            self.defer_eoa_until_phase2_step,
+        )
+        print("eoa_deferral_mode:", self.eoa_deferral_mode)
         print("remdm_strategy:",self.remdm_strategy)
         print("remdm_temperature:",self.remdm_temperature)
+        print("remdm_temperature_end:",self.remdm_temperature_end)
+        print("remdm_temperature_anneal:",self.remdm_temperature_anneal)
         print("remdm_loop_k:",self.remdm_loop_k)
         print("remdm_loop_tail_freeze:",self.remdm_loop_tail_freeze)
         print("remdm_loop_start_step:",self.remdm_loop_start_step)
@@ -2815,6 +2988,12 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled(EmuVLAModel):
         print("smc_weight_mode:",self.smc_weight_mode)
         print("smc_blend_alpha:",self.smc_blend_alpha)
         print("smc_hole_debit:",self.smc_hole_debit)
+        print("smc_select_mode:",self.smc_select_mode)
+        print("smc_select_temperature:",self.smc_select_temperature)
+        print("smc_select_floor:",self.smc_select_floor)
+        print("smc_rejuvenate:",self.smc_rejuvenate)
+        print("smc_rejuvenate_tokens:",self.smc_rejuvenate_tokens)
+        print("smc_rejuvenate_commit_cap:",self.smc_rejuvenate_commit_cap)
         print("smc_shared_image:",self.smc_shared_image)
         print("offload_vision_tokenizer:",self.offload_vision_tokenizer)
         print("use_kv_cache:",self.use_kv_cache)
@@ -2823,6 +3002,148 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled(EmuVLAModel):
         print("use_dllm_cache_phase2:",self.use_dllm_cache_phase2)
         print("dllm_refresh_interval:",self.dllm_refresh_interval)
         print("dllm_transfer_ratio:",self.dllm_transfer_ratio)
+        self.particle_stats_path = kwargs.get("particle_stats_path", None)
+        self._episode_info = None
+        print("particle_stats_path:", self.particle_stats_path)
+
+
+    def set_episode_info(self, sequence_i, subtask_i, subtask):
+        self._episode_info = {
+            "sequence": int(sequence_i),
+            "position": int(subtask_i),
+            "task": str(subtask),
+        }
+
+    def _rejuvenate_duplicates(
+        self,
+        input_ids,
+        input_ids_gen,
+        dup_mask,
+        token_logprob,
+        mask_token_id,
+        seq_len,
+    ):
+        """Resample-move: remask committed action tokens on duplicate clones.
+
+        Keeps one pristine copy per unique ancestor; duplicates re-decode the
+        remasked positions independently over the remaining steps.  EOA and
+        its tail stay committed so the executed-span semantics are unchanged.
+        """
+        image_len = seq_len - 70
+        act_len = input_ids_gen.shape[1] - image_len - 1
+        total = 0
+        rows = torch.where(dup_mask)[0]
+        for row in rows.tolist():
+            act = input_ids_gen[row, image_len + 1:]
+            committed = act != mask_token_id
+            eoa_pos = torch.where(act == self.eoa_token_id)[0]
+            span_end = int(eoa_pos[0]) if len(eoa_pos) > 0 else act_len
+            eligible = committed.clone()
+            eligible[span_end:] = False
+            n_eligible = int(eligible.sum())
+            if n_eligible == 0:
+                continue
+            k = min(self.smc_rejuvenate_tokens, n_eligible)
+            idx_eligible = torch.where(eligible)[0]
+            if self.smc_rejuvenate == 'coarse':
+                chosen = idx_eligible[:k]
+            else:
+                conf = token_logprob[row][idx_eligible]
+                order = torch.argsort(conf)
+                chosen = idx_eligible[order[:k]]
+            input_ids_gen[row, image_len + 1 + chosen] = mask_token_id
+            input_ids[row, -seq_len + image_len + 1 + chosen] = mask_token_id
+            total += int(k)
+        return len(rows), total
+
+    def _decode_particle_row(self, row_ids, last_token_id):
+        """FAST-decode one particle row; None when the row is undecodable."""
+        boa = torch.where(row_ids == self.boa_token_id)[0]
+        if len(boa) == 0:
+            return None
+        start = int(boa[0]) + 1
+        eoa = torch.where(row_ids == self.eoa_token_id)[0]
+        eoa = eoa[eoa >= start]
+        eoa_found = len(eoa) > 0
+        end = int(eoa[0]) if eoa_found else row_ids.shape[0]
+        tokens = row_ids[start:end]
+        if tokens.numel() == 0:
+            return None
+        try:
+            processed = (last_token_id - tokens).unsqueeze(0)
+            decoded = self.action_tokenizer.decode(
+                processed,
+                time_horizon=self.predict_action_frames,
+                action_dim=self.action_dim,
+            )
+            action = torch.from_numpy(decoded[0])
+        except Exception:
+            return None
+        if self.normalize_action:
+            action = self.unnormalize_action(action)
+        if action.ndim < 2 or action.shape[-1] != self.action_dim:
+            return None
+        motion = float(action[..., :3].abs().mean())
+        gripper = [1 if float(g) > 0 else -1 for g in action[..., -1].reshape(-1)]
+        return motion, gripper, int(tokens.numel()), eoa_found
+
+    def _log_particle_stats(
+        self,
+        particle_pool,
+        particle_scores,
+        selected,
+        last_token_id,
+        select_probs=None,
+        pool_info=None,
+    ):
+        """Append one JSONL record per chunk; diagnostics only, never raises."""
+        try:
+            scores = (
+                particle_scores.detach().float().cpu().tolist()
+                if particle_scores is not None
+                else None
+            )
+            particles = []
+            for i in range(particle_pool.shape[0]):
+                info = {
+                    "score": (
+                        round(scores[i], 4) if scores is not None else None
+                    ),
+                }
+                decoded = self._decode_particle_row(
+                    particle_pool[i].detach().cpu(), last_token_id
+                )
+                if decoded is None:
+                    info["decode_ok"] = False
+                else:
+                    motion, gripper, n_tokens, eoa_found = decoded
+                    info.update({
+                        "decode_ok": True,
+                        "motion": round(motion, 5),
+                        "gripper": gripper,
+                        "action_tokens": n_tokens,
+                        "eoa": eoa_found,
+                    })
+                particles.append(info)
+            record = {
+                "episode": self._episode_info,
+                "chunk": int(self.rollout_step_counter),
+                "selected": int(selected),
+                "select_probs": (
+                    [
+                        round(float(x), 4)
+                        for x in select_probs.detach().cpu().tolist()
+                    ]
+                    if select_probs is not None
+                    else None
+                ),
+                "pool": pool_info,
+                "particles": particles,
+            }
+            with open(self.particle_stats_path, "a") as f:
+                f.write(json.dumps(record) + "\n")
+        except Exception as exc:
+            print(f"[particle-stats] logging skipped: {exc}")
 
 
     @torch.inference_mode()
@@ -2978,7 +3299,12 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled(EmuVLAModel):
                 42 + self.rollout_step_counter
             )
             phase2_total = self.steps - self.image_steps_phase1
-            remdm_step_stats = {'remasked': 0, 'unmasked': 0}
+            remdm_step_stats = {
+                'remasked': 0,
+                'unmasked': 0,
+                'eoa_deferred': 0,
+                'eoa_quota_overflow': 0,
+            }
             smc_active = self.smc_particles > 1
             smc_log_weights = None
             smc_traj_logprob = None
@@ -2987,6 +3313,13 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled(EmuVLAModel):
             smc_state_count = None
             smc_pos_logprob = None
             smc_pos_active = None
+            smc_cap = None
+            chunk_pool_info = {
+                'resamples': 0,
+                'unique_ancestors': None,
+                'rejuv_rows': 0,
+                'rejuv_tokens': 0,
+            }
             smc_step_stats = {} if smc_active else None
             dllm_active_phase1 = self.use_dllm_cache_phase1 and full_prefix_cache
             dllm_active_phase2 = self.use_dllm_cache_phase2 and full_prefix_cache
@@ -3070,6 +3403,10 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled(EmuVLAModel):
                             image_only=image_only,
                             action_noise_schedule=self.action_mask_schedule,
                             action_argmax=self.action_argmax,
+                            defer_eoa_until_phase2_step=(
+                                self.defer_eoa_until_phase2_step
+                            ),
+                            transition_stats=remdm_step_stats,
                         )
                         image_temperature, action_temperature = temperatures
                         self.dllm_cache_skips += 1
@@ -3102,14 +3439,20 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled(EmuVLAModel):
                                 kv_attention_mask=kv_attention_mask,
                                 prefix_next_logits=kv_cache.get('prefix_next_logits') if kv_cache is not None else None,
                                 action_noise_schedule=self.action_mask_schedule,
+                                defer_eoa_until_phase2_step=(
+                                    self.defer_eoa_until_phase2_step
+                                ),
                                 remdm_strategy=self.remdm_strategy,
                                 remdm_temperature=self.remdm_temperature,
+                                remdm_temperature_end=self.remdm_temperature_end,
+                                remdm_temperature_anneal=self.remdm_temperature_anneal,
                                 remdm_loop_k=self.remdm_loop_k,
                                 remdm_loop_tail_freeze=self.remdm_loop_tail_freeze,
                                 remdm_loop_start_step=self.remdm_loop_start_step,
                                 remdm_stats=remdm_step_stats,
                                 smc_stats=smc_step_stats,
                                 smc_action_temperature=self.smc_action_temperature,
+                                smc_commit_cap=smc_cap,
                                 smc_shared_image=self.smc_shared_image,
                                 action_argmax=self.action_argmax,
                             )
@@ -3264,10 +3607,62 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled(EmuVLAModel):
                                 if smc_pos_logprob is not None:
                                     smc_pos_logprob = smc_pos_logprob[ancestor_idx]
                                     smc_pos_active = smc_pos_active[ancestor_idx]
+                                if smc_cap is not None:
+                                    smc_cap = smc_cap[ancestor_idx]
+                                chunk_pool_info['resamples'] += 1
+                                chunk_pool_info['unique_ancestors'] = int(
+                                    torch.unique(ancestor_idx).numel()
+                                )
+                                if self.smc_rejuvenate != 'off':
+                                    dup = torch.zeros_like(
+                                        ancestor_idx, dtype=torch.bool
+                                    )
+                                    seen = set()
+                                    for pos_i, anc in enumerate(
+                                        ancestor_idx.tolist()
+                                    ):
+                                        if anc in seen:
+                                            dup[pos_i] = True
+                                        seen.add(anc)
+                                    token_logprob = smc_step_stats.get(
+                                        'action_token_logprob'
+                                    )
+                                    if bool(dup.any()) and token_logprob is not None:
+                                        n_rows, n_tokens = self._rejuvenate_duplicates(
+                                            input_ids,
+                                            input_ids_gen,
+                                            dup,
+                                            token_logprob.detach()[ancestor_idx],
+                                            mask_token_id,
+                                            seq_len,
+                                        )
+                                        if n_tokens > 0:
+                                            if smc_cap is None:
+                                                smc_cap = torch.full(
+                                                    (input_ids.shape[0], 1),
+                                                    float('inf'),
+                                                    device=input_ids.device,
+                                                )
+                                            smc_cap[dup] = float(
+                                                self.smc_rejuvenate_commit_cap
+                                            )
+                                            chunk_pool_info['rejuv_rows'] += n_rows
+                                            chunk_pool_info['rejuv_tokens'] += n_tokens
+                                            self.smc_rejuvenation_events += 1
+                                            self.smc_rejuvenated_tokens += n_tokens
                                 smc_log_weights.zero_()
                                 self.smc_resamples += 1
                 self.remdm_remasks += int(remdm_step_stats['remasked'])
                 self.remdm_unmasks += int(remdm_step_stats['unmasked'])
+                self.eoa_commitments_deferred += int(
+                    remdm_step_stats['eoa_deferred']
+                )
+                self.eoa_defer_quota_overflows += int(
+                    remdm_step_stats['eoa_quota_overflow']
+                )
+                particle_scores = None
+                selected_particle = 0
+                select_probs = None
                 if (
                     smc_active
                     and smc_traj_logprob is not None
@@ -3296,7 +3691,29 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled(EmuVLAModel):
                         ).float().clamp_min(1.0)
                     else:
                         smc_scores = commit_scores
-                    best_particle = int(torch.argmax(smc_scores).item())
+                    if self.smc_select_mode == 'sample':
+                        # Truncated posterior readout: draw among particles
+                        # within `floor` nats/token of the leader so repeated
+                        # visits to the same state execute decorrelated
+                        # feasible attempts instead of the mode every time.
+                        shifted = smc_scores - smc_scores.max()
+                        feasible = shifted >= -self.smc_select_floor
+                        sel_logits = shifted / self.smc_select_temperature
+                        sel_logits = torch.where(
+                            feasible,
+                            sel_logits,
+                            torch.full_like(sel_logits, float('-inf')),
+                        )
+                        select_probs = torch.softmax(sel_logits.float(), dim=0)
+                        best_particle = int(
+                            torch.multinomial(
+                                select_probs, 1, generator=generator
+                            ).item()
+                        )
+                    else:
+                        best_particle = int(torch.argmax(smc_scores).item())
+                    particle_scores = smc_scores
+                    selected_particle = best_particle
                     outputs = sampled_ids[best_particle:best_particle + 1]
                 else:
                     outputs = sampled_ids
@@ -3308,6 +3725,15 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled(EmuVLAModel):
 
                 speed = (outputs.shape[-1])/elapsed
                 self.inference_time.append(speed)
+                if self.particle_stats_path is not None:
+                    self._log_particle_stats(
+                        sampled_ids,
+                        particle_scores,
+                        selected_particle,
+                        last_token_id,
+                        select_probs=select_probs,
+                        pool_info=chunk_pool_info,
+                    )
 
             eoa_token_index=torch.where(outputs==self.eoa_token_id)[1]
             if len(eoa_token_index) > 0:
@@ -3375,6 +3801,39 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled(EmuVLAModel):
             action_pred = np.array(action.to(torch.float32))
         return action_pred
 
+def _remdm_step_temperature(
+    remdm_temperature,
+    remdm_temperature_end,
+    remdm_temperature_anneal,
+    phase2_step,
+    phase2_total,
+    remdm_loop_tail_freeze,
+):
+    """Per-step action logits temperature; the base value when no anneal is set."""
+    if (
+        remdm_temperature_end is None
+        or phase2_step is None
+        or not phase2_total
+    ):
+        return remdm_temperature
+    if remdm_temperature_anneal == 'linear':
+        frac = phase2_step / max(phase2_total - 1, 1)
+        return remdm_temperature + (remdm_temperature_end - remdm_temperature) * frac
+    # 'step': base temperature while the loop can still repair commits, end
+    # temperature inside the frozen tail where commits are final.
+    if phase2_step >= phase2_total - remdm_loop_tail_freeze:
+        return remdm_temperature_end
+    return remdm_temperature
+
+
+def _eoa_deferral_active(phase2_step, defer_eoa_until_phase2_step):
+    return (
+        defer_eoa_until_phase2_step > 0
+        and phase2_step is not None
+        and phase2_step < defer_eoa_until_phase2_step
+    )
+
+
 def _denoise_phase2_shared_image(
     model,
     input_ids,
@@ -3395,14 +3854,18 @@ def _denoise_phase2_shared_image(
     kv_attention_mask,
     prefix_next_logits,
     action_noise_schedule,
+    defer_eoa_until_phase2_step,
     remdm_strategy,
     remdm_temperature,
+    remdm_temperature_end,
+    remdm_temperature_anneal,
     remdm_loop_k,
     remdm_loop_tail_freeze,
     remdm_loop_start_step,
     remdm_stats,
     smc_stats,
     smc_action_temperature,
+    smc_commit_cap,
     action_argmax,
 ):
     """Phase-2 step with one shared image trajectory and per-particle actions.
@@ -3487,8 +3950,16 @@ def _denoise_phase2_shared_image(
     action_logits = act_logits_full[:, :act_len, :]
     if allowed_action_token_ids is not None:
         _restrict_logits_to_allowed_ids_(action_logits, allowed_action_token_ids)
-    if remdm_strategy != 'none' and remdm_temperature != 1.0:
-        action_logits.div_(remdm_temperature)
+    step_remdm_temperature = _remdm_step_temperature(
+        remdm_temperature,
+        remdm_temperature_end,
+        remdm_temperature_anneal,
+        phase2_step,
+        phase2_total,
+        remdm_loop_tail_freeze,
+    )
+    if remdm_strategy != 'none' and step_remdm_temperature != 1.0:
+        action_logits.div_(step_remdm_temperature)
     if smc_stats is not None and smc_action_temperature != 1.0:
         action_logits.div_(smc_action_temperature)
 
@@ -3503,6 +3974,12 @@ def _denoise_phase2_shared_image(
     act_gen = input_ids_gen[:, image_len + 1:]
     act_unknown = act_gen == mask_token_id
     sampled_act = torch.where(act_unknown, sampled_act, act_gen)
+    deferred_eoa = deferred_eoa_positions(
+        sampled_act,
+        eoa_token_id=151845,
+        phase2_step=phase2_step,
+        defer_until_step=defer_eoa_until_phase2_step,
+    )
     clean_act_probs = torch.gather(
         act_probs, -1, sampled_act.long()[..., None]
     ).squeeze(-1)
@@ -3526,9 +4003,28 @@ def _denoise_phase2_shared_image(
         min=torch.zeros_like(action_mask_len),
         max=act_unknown.sum(dim=-1, keepdim=True),
     )
+    if smc_commit_cap is not None:
+        # Resample-move debt guard: rejuvenated rows re-commit at most `cap`
+        # tokens per step instead of bulk-committing the remasked backlog.
+        action_mask_len = torch.maximum(
+            action_mask_len,
+            act_unknown.sum(dim=-1, keepdim=True).float() - smc_commit_cap,
+        )
     action_mask_len = torch.clamp(action_mask_len, max=68)
     action_masking = mask_by_random_topk(
-        action_mask_len, act_sel, action_temperature, generator=generator
+        action_mask_len,
+        act_sel,
+        action_temperature,
+        generator=generator,
+        force_lowest_mask=(
+            deferred_eoa
+            if _eoa_deferral_active(
+                phase2_step,
+                defer_eoa_until_phase2_step,
+            )
+            else None
+        ),
+        transition_stats=remdm_stats,
     )
 
     if remdm_strategy == 'loop':
@@ -3539,8 +4035,17 @@ def _denoise_phase2_shared_image(
             and phase2_step < phase2_total - remdm_loop_tail_freeze
         )
         if in_loop_window:
-            loop_remask = loop_remask_positions(
+            # A pre-gate EOA must not freeze itself or its suffix out of the
+            # repair candidate set.  Normally such an EOA never reaches the
+            # committed state, but sanitizing here also repairs resumed or
+            # externally supplied states that contain one.
+            loop_current_ids = torch.where(
+                deferred_eoa,
+                torch.full_like(act_gen, mask_token_id),
                 act_gen,
+            )
+            loop_remask = loop_remask_positions(
+                loop_current_ids,
                 clean_act_probs,
                 mask_token_id=mask_token_id,
                 eoa_token_id=151845,
@@ -3551,6 +4056,8 @@ def _denoise_phase2_shared_image(
                 remdm_stats['remasked'] = (
                     remdm_stats.get('remasked', 0) + loop_remask.sum()
                 )
+
+    if remdm_strategy == 'loop':
         if remdm_stats is not None:
             remdm_stats['unmasked'] = (
                 remdm_stats.get('unmasked', 0)
@@ -3634,25 +4141,33 @@ def denoise_2phase_decoupled(
     action_noise_schedule=None,
     remdm_strategy='none',
     remdm_temperature=1.0,
+    remdm_temperature_end=None,
+    remdm_temperature_anneal='step',
     remdm_loop_k=2,
     remdm_loop_tail_freeze=3,
     remdm_loop_start_step=0,
     remdm_stats=None,
     smc_stats=None,
     smc_action_temperature=1.0,
+    smc_commit_cap=None,
     smc_shared_image=False,
     action_argmax=False,
+    defer_eoa_until_phase2_step=0,
 ):
     eoa_index=None
     # Per-row EOA scan so batched SMC particles never mask each other's tails
     # (single-row behavior is unchanged).
-    eoa_rows, eoa_cols = torch.where(input_ids_gen == 151845)
-    if eoa_rows.numel() > 0:
-        eoa_index = eoa_cols[0]
-        for row in torch.unique(eoa_rows):
-            row_eoa_index = eoa_cols[eoa_rows == row][0]
-            if row_eoa_index < seq_len - 1:
-                input_ids[row, -seq_len + row_eoa_index + 1:] = mask_token_id
+    if not _eoa_deferral_active(
+        phase2_step,
+        defer_eoa_until_phase2_step,
+    ):
+        eoa_rows, eoa_cols = torch.where(input_ids_gen == 151845)
+        if eoa_rows.numel() > 0:
+            eoa_index = eoa_cols[0]
+            for row in torch.unique(eoa_rows):
+                row_eoa_index = eoa_cols[eoa_rows == row][0]
+                if row_eoa_index < seq_len - 1:
+                    input_ids[row, -seq_len + row_eoa_index + 1:] = mask_token_id
 
     use_kv_cache = past_key_values is not None and cached_prefix_input_ids is not None
     if (
@@ -3684,14 +4199,18 @@ def denoise_2phase_decoupled(
             kv_attention_mask,
             prefix_next_logits,
             action_noise_schedule,
+            defer_eoa_until_phase2_step,
             remdm_strategy,
             remdm_temperature,
+            remdm_temperature_end,
+            remdm_temperature_anneal,
             remdm_loop_k,
             remdm_loop_tail_freeze,
             remdm_loop_start_step,
             remdm_stats,
             smc_stats,
             smc_action_temperature,
+            smc_commit_cap,
             action_argmax,
         )
     if use_kv_cache:
@@ -3753,8 +4272,16 @@ def denoise_2phase_decoupled(
             )
         # ReMDM logits tempering is action-only; image sampling keeps the
         # original numerics (mirrors the LIBERO integration).
-        if remdm_strategy != 'none' and remdm_temperature != 1.0:
-            logits[:, image_len + 1:, :].div_(remdm_temperature)
+        step_remdm_temperature = _remdm_step_temperature(
+            remdm_temperature,
+            remdm_temperature_end,
+            remdm_temperature_anneal,
+            phase2_step,
+            phase2_total,
+            remdm_loop_tail_freeze,
+        )
+        if remdm_strategy != 'none' and step_remdm_temperature != 1.0:
+            logits[:, image_len + 1:, :].div_(step_remdm_temperature)
         # SMC action tempering is likewise action-only and independent of the
         # ReMDM flag, so SMC-only runs can still control sampling sharpness.
         if smc_stats is not None and smc_action_temperature != 1.0:
@@ -3816,12 +4343,38 @@ def denoise_2phase_decoupled(
         act_unknown = unknown_map[:, image_len+1:].sum(dim=-1, keepdim=True)
         image_mask_len = torch.clamp(image_mask_len, min=torch.zeros_like(image_mask_len), max=img_unknown)
         action_mask_len = torch.clamp(action_mask_len, min=torch.zeros_like(action_mask_len), max=act_unknown)
+        if smc_commit_cap is not None:
+            # Resample-move debt guard (see shared-image path).
+            action_mask_len = torch.maximum(
+                action_mask_len, act_unknown.float() - smc_commit_cap
+            )
 
         image_masking = mask_by_random_topk(image_mask_len, selected_probs[:, :image_len], image_temperature, generator=generator)
         boa_keep = torch.zeros(unknown_map[:, image_len:image_len+1].shape, dtype=torch.bool, device=unknown_map.device)
         # Clamp action_mask_len to [0, 68] to avoid gather OOB in mask_by_random_topk (max valid index for len=69).
         action_mask_len = torch.clamp(action_mask_len, max=68)
-        action_masking = mask_by_random_topk(action_mask_len, selected_probs[:, image_len+1:], action_temperature, generator=generator)
+        act_ids = sampled_ids[:, image_len + 1:]
+        deferred_eoa = deferred_eoa_positions(
+            act_ids,
+            eoa_token_id=151845,
+            phase2_step=phase2_step,
+            defer_until_step=defer_eoa_until_phase2_step,
+        )
+        action_masking = mask_by_random_topk(
+            action_mask_len,
+            selected_probs[:, image_len + 1:],
+            action_temperature,
+            generator=generator,
+            force_lowest_mask=(
+                deferred_eoa
+                if _eoa_deferral_active(
+                    phase2_step,
+                    defer_eoa_until_phase2_step,
+                )
+                else None
+            ),
+            transition_stats=remdm_stats,
+        )
         if remdm_strategy == 'loop':
             # MaskGIT-style ReMDM loop (paper App. D.4): keep the
             # confidence-ordered reveal above untouched and remask the k
@@ -3839,8 +4392,16 @@ def denoise_2phase_decoupled(
                 and phase2_step < phase2_total - remdm_loop_tail_freeze
             )
             if in_loop_window:
-                loop_remask = loop_remask_positions(
+                loop_current_ids = torch.where(
+                    deferred_eoa,
+                    torch.full_like(
+                        input_ids_gen[:, image_len + 1:],
+                        mask_token_id,
+                    ),
                     input_ids_gen[:, image_len + 1:],
+                )
+                loop_remask = loop_remask_positions(
+                    loop_current_ids,
                     clean_candidate_probs[:, image_len + 1:],
                     mask_token_id=mask_token_id,
                     eoa_token_id=151845,
@@ -3851,6 +4412,8 @@ def denoise_2phase_decoupled(
                     remdm_stats['remasked'] = (
                         remdm_stats.get('remasked', 0) + loop_remask.sum()
                     )
+
+        if remdm_strategy == 'loop':
             if remdm_stats is not None:
                 remdm_stats['unmasked'] = (
                     remdm_stats.get('unmasked', 0)
@@ -3864,7 +4427,6 @@ def denoise_2phase_decoupled(
             # is usually very confident on that filler, so counting them
             # would bias resampling toward early-EOA particles; exclude them.
             act_committed = ~action_masking
-            act_ids = sampled_ids[:, image_len + 1:]
             act_positions = torch.arange(
                 act_ids.shape[1], device=act_ids.device
             ).unsqueeze(0)

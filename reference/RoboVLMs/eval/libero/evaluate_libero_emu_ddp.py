@@ -443,6 +443,27 @@ def parser_args():
         help="Positive softmax temperature used by the ReMDM action denoiser.",
     )
     parser.add_argument(
+        "--remdm_temperature_end",
+        default=None,
+        type=float,
+        help=(
+            "Anneal the phase-2 action logits temperature from "
+            "--remdm_temperature down (or up) to this value across phase-2 "
+            "steps. Unset keeps the constant-temperature behavior. With "
+            "--remdm_temperature_anneal step (default) the switch happens at "
+            "the frozen tail (phase2_steps - remdm_loop_tail_freeze): explore "
+            "while the loop can still repair commits, sharpen once commits "
+            "are final (non-loop strategies reuse the same boundary). "
+            "'linear' ramps evenly across all phase-2 steps."
+        ),
+    )
+    parser.add_argument(
+        "--remdm_temperature_anneal",
+        default="step",
+        choices=["step", "linear"],
+        help="Schedule shape used by --remdm_temperature_end.",
+    )
+    parser.add_argument(
         "--action_argmax",
         action="store_true",
         help=(
@@ -603,6 +624,16 @@ def parser_args():
         parser.error(
             "--remdm_strategy requires --dis_i2a_2phase_decoupled_capped"
         )
+    if args.remdm_temperature_end is not None:
+        if (
+            not math.isfinite(args.remdm_temperature_end)
+            or args.remdm_temperature_end <= 0.0
+        ):
+            parser.error("--remdm_temperature_end must be finite and positive")
+        if not remdm_requested:
+            parser.error(
+                "--remdm_temperature_end requires an active --remdm_strategy"
+            )
     if args.action_argmax and not args.dis_i2a_2phase_decoupled_capped:
         parser.error(
             "--action_argmax requires --dis_i2a_2phase_decoupled_capped"
@@ -740,6 +771,8 @@ def main():
             remdm_strategy=args.remdm_strategy,
             remdm_eta=args.remdm_eta,
             remdm_temperature=args.remdm_temperature,
+            remdm_temperature_end=args.remdm_temperature_end,
+            remdm_temperature_anneal=args.remdm_temperature_anneal,
             remdm_loop_k=args.remdm_loop_k,
             remdm_loop_tail_freeze=args.remdm_loop_tail_freeze,
             remdm_loop_start_step=args.remdm_loop_start_step,
@@ -899,6 +932,12 @@ def main():
                 "remdm_strategy": str(model.remdm_strategy),
                 "remdm_eta": float(model.remdm_eta),
                 "remdm_temperature": float(model.remdm_temperature),
+                "remdm_temperature_end": (
+                    None
+                    if model.remdm_temperature_end is None
+                    else float(model.remdm_temperature_end)
+                ),
+                "remdm_temperature_anneal": str(model.remdm_temperature_anneal),
                 "remdm_loop_k": int(model.remdm_loop_k),
                 "remdm_loop_tail_freeze": int(model.remdm_loop_tail_freeze),
                 "remdm_loop_start_step": int(model.remdm_loop_start_step),
