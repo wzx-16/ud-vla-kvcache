@@ -57,6 +57,7 @@ import math
 sys.path.append(str(Path(__file__).absolute().parents[1] / "libero"))
 from remdm_sampler import (
     deferred_eoa_positions,
+    drop_remask_positions,
     loop_remask_positions,
     quota_preserving_forced_mask,
 )
@@ -2759,9 +2760,19 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled(EmuVLAModel):
         self.remdm_loop_k = int(kwargs.get("remdm_loop_k", 2))
         self.remdm_loop_tail_freeze = int(kwargs.get("remdm_loop_tail_freeze", 3))
         self.remdm_loop_start_step = int(kwargs.get("remdm_loop_start_step", 0))
+        self.remdm_loop_criterion = str(
+            kwargs.get("remdm_loop_criterion", "lowconf")
+        )
+        self.remdm_drop_delta = float(kwargs.get("remdm_drop_delta", 1.5))
         self.action_argmax = bool(kwargs.get("action_argmax", False))
         if self.remdm_strategy not in {"none", "loop"}:
             raise ValueError("remdm_strategy must be one of: none, loop")
+        if self.remdm_loop_criterion not in {"lowconf", "drop"}:
+            raise ValueError(
+                "remdm_loop_criterion must be 'lowconf' or 'drop'"
+            )
+        if not math.isfinite(self.remdm_drop_delta) or self.remdm_drop_delta < 0:
+            raise ValueError("remdm_drop_delta must be finite and >= 0")
         if (
             not math.isfinite(self.remdm_temperature)
             or self.remdm_temperature <= 0.0
@@ -2806,6 +2817,19 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled(EmuVLAModel):
         self.remdm_remasks = 0
         self.remdm_unmasks = 0
         self.debug_image=kwargs.get("debug_image",False)
+        self.save_future_images = bool(kwargs.get("save_future_images", False))
+        future_image_dir = kwargs.get("future_image_dir", None)
+        if self.save_future_images and future_image_dir is None:
+            raise ValueError(
+                "save_future_images=True requires a future_image_dir"
+            )
+        self.future_image_dir = (
+            Path(future_image_dir) if future_image_dir is not None else None
+        )
+        if self.future_image_dir is not None:
+            self.future_image_dir.mkdir(parents=True, exist_ok=True)
+        self.future_images_saved = 0
+        self.future_image_save_failures = 0
         self.use_kv_cache=kwargs.get("use_kv_cache",True)
         legacy_dllm_cache = bool(kwargs.get("use_dllm_cache",False))
         self.use_dllm_cache_phase1 = bool(
@@ -2980,7 +3004,11 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled(EmuVLAModel):
         print("remdm_loop_k:",self.remdm_loop_k)
         print("remdm_loop_tail_freeze:",self.remdm_loop_tail_freeze)
         print("remdm_loop_start_step:",self.remdm_loop_start_step)
+        print("remdm_loop_criterion:",self.remdm_loop_criterion)
+        print("remdm_drop_delta:",self.remdm_drop_delta)
         print("action_argmax:",self.action_argmax)
+        print("save_future_images:",self.save_future_images)
+        print("future_image_dir:",self.future_image_dir)
         print("smc_particles:",self.smc_particles)
         print("smc_resample_threshold:",self.smc_resample_threshold)
         print("smc_action_temperature:",self.smc_action_temperature)
@@ -3013,6 +3041,71 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled(EmuVLAModel):
             "position": int(subtask_i),
             "task": str(subtask),
         }
+
+    def _save_future_image_prediction(self, generated_ids, selected_particle=0):
+        """Decode and save the selected static-camera future prediction."""
+        if not self.save_future_images:
+            return
+
+        try:
+            row = generated_ids[0]
+            image_starts = torch.where(row == self.img_token_id)[0]
+            if image_starts.numel() == 0:
+                raise ValueError("generated sequence has no <image> token")
+
+            image_start = int(image_starts[0]) + 1
+            image_ends = torch.where(row[image_start:] == self.eof_token_id)[0]
+            if image_ends.numel() == 0:
+                raise ValueError("generated sequence has no image <eof> token")
+            image_end = image_start + int(image_ends[0])
+
+            image_tokens = row[image_start:image_end] - self.bov_token_id
+            if image_tokens.numel() != 25 * 25:
+                raise ValueError(
+                    "expected 625 static future-image tokens, got "
+                    f"{image_tokens.numel()}"
+                )
+            if bool(((image_tokens < 0) | (image_tokens >= 32768)).any()):
+                raise ValueError(
+                    "future-image codebook indices must be in [0, 32767]"
+                )
+
+            decode_device = next(self.image_tokenizer.parameters()).device
+            image_tokens = image_tokens.reshape(1, 25, 25).to(decode_device)
+            with torch.no_grad():
+                reconstruction = self.image_tokenizer.decode(image_tokens)
+            images = self.image_processor.postprocess(reconstruction)["pixel_values"]
+            if len(images) == 0:
+                raise ValueError("vision tokenizer returned no decoded image")
+
+            episode = self._episode_info or {}
+            sequence = int(episode.get("sequence", -1))
+            position = int(episode.get("position", -1))
+            task = str(episode.get("task", "unknown"))
+            safe_task = "".join(
+                char if char.isalnum() or char in {"-", "_"} else "_"
+                for char in task
+            )
+            output_dir = (
+                self.future_image_dir
+                / f"sequence_{sequence:04d}"
+                / f"subtask_{position:02d}_{safe_task}"
+            )
+            output_dir.mkdir(parents=True, exist_ok=True)
+            output_path = output_dir / (
+                f"chunk_{self.rollout_step_counter:03d}"
+                f"_particle_{int(selected_particle):02d}.png"
+            )
+            images[0].save(output_path)
+            self.future_images_saved += 1
+        except Exception as exc:
+            self.future_image_save_failures += 1
+            print(
+                "[future-image] failed to save prediction for "
+                f"episode={self._episode_info}, "
+                f"chunk={self.rollout_step_counter}: {type(exc).__name__}: {exc}",
+                flush=True,
+            )
 
     def _rejuvenate_duplicates(
         self,
@@ -3095,6 +3188,9 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled(EmuVLAModel):
         last_token_id,
         select_probs=None,
         pool_info=None,
+        first_commit=None,
+        log_image_commits=False,
+        drop_info=None,
     ):
         """Append one JSONL record per chunk; diagnostics only, never raises."""
         try:
@@ -3138,8 +3234,37 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled(EmuVLAModel):
                     else None
                 ),
                 "pool": pool_info,
+                "first_commit": (
+                    [
+                        int(v - self.image_steps_phase1) if v >= 0 else -1
+                        for v in first_commit[selected][-69:]
+                        .detach()
+                        .cpu()
+                        .tolist()
+                    ]
+                    if first_commit is not None
+                    else None
+                ),
                 "particles": particles,
             }
+            if first_commit is not None and log_image_commits:
+                row = particle_pool[selected].detach().cpu()
+                img_pos = torch.where((row >= 151854) & (row < 184622))[0][:625]
+                record["first_commit_image"] = (
+                    first_commit[selected]
+                    .detach()
+                    .cpu()[img_pos]
+                    .tolist()
+                )
+            if drop_info is not None:
+                record["drop_steps"] = drop_info['steps']
+                for name in ('ref', 'final_lp', 'max'):
+                    t = drop_info[name]
+                    record[f"drop_{name}"] = (
+                        [round(float(x), 3) for x in t[selected].detach().cpu().tolist()]
+                        if t is not None
+                        else None
+                    )
             with open(self.particle_stats_path, "a") as f:
                 f.write(json.dumps(record) + "\n")
         except Exception as exc:
@@ -3314,13 +3439,28 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled(EmuVLAModel):
             smc_pos_logprob = None
             smc_pos_active = None
             smc_cap = None
+            first_commit_step = None
+            drop_ref = None
+            drop_active = None
+            drop_max = None
+            drop_last_lp = None
+            drop_ref_masked = None
+            drop_step_stats = []
             chunk_pool_info = {
                 'resamples': 0,
                 'unique_ancestors': None,
                 'rejuv_rows': 0,
                 'rejuv_tokens': 0,
             }
-            smc_step_stats = {} if smc_active else None
+            smc_step_stats = (
+                {}
+                if (
+                    smc_active
+                    or self.particle_stats_path is not None
+                    or self.remdm_loop_criterion == 'drop'
+                )
+                else None
+            )
             dllm_active_phase1 = self.use_dllm_cache_phase1 and full_prefix_cache
             dllm_active_phase2 = self.use_dllm_cache_phase2 and full_prefix_cache
             dllm_feature_cache = None
@@ -3449,6 +3589,9 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled(EmuVLAModel):
                                 remdm_loop_k=self.remdm_loop_k,
                                 remdm_loop_tail_freeze=self.remdm_loop_tail_freeze,
                                 remdm_loop_start_step=self.remdm_loop_start_step,
+                                remdm_loop_criterion=self.remdm_loop_criterion,
+                                remdm_drop_delta=self.remdm_drop_delta,
+                                remdm_drop_ref=drop_ref_masked,
                                 remdm_stats=remdm_step_stats,
                                 smc_stats=smc_step_stats,
                                 smc_action_temperature=self.smc_action_temperature,
@@ -3477,6 +3620,71 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled(EmuVLAModel):
                         else:
                             input_ids, input_ids_gen, temperatures, sampled_ids = _joint_step()
                             image_temperature, action_temperature = temperatures
+
+                    gen_state = input_ids_gen != mask_token_id
+                    if first_commit_step is None:
+                        first_commit_step = torch.full_like(
+                            gen_state, -1, dtype=torch.long
+                        )
+                    elif first_commit_step.shape[0] != gen_state.shape[0]:
+                        # SMC fork: all particles inherit the shared phase-1 history.
+                        first_commit_step = first_commit_step.repeat(
+                            gen_state.shape[0], 1
+                        )
+                    newly = (first_commit_step < 0) & gen_state
+                    first_commit_step[newly] = step
+
+                    if not image_only and smc_step_stats is not None:
+                        tok_lp = smc_step_stats.get('action_token_logprob')
+                        new_commit = smc_step_stats.get('action_new_commit_mask')
+                        committed = smc_step_stats.get('action_committed_mask')
+                        if (
+                            tok_lp is not None
+                            and new_commit is not None
+                            and committed is not None
+                        ):
+                            tok_lp = tok_lp.detach().float()
+                            new_commit = new_commit.detach()
+                            committed = committed.detach()
+                            if drop_ref is None:
+                                drop_ref = torch.zeros_like(tok_lp)
+                                drop_active = torch.zeros_like(new_commit)
+                                drop_max = torch.zeros_like(tok_lp)
+                            elif drop_ref.shape[0] != tok_lp.shape[0]:
+                                drop_ref = drop_ref.repeat(tok_lp.shape[0], 1)
+                                drop_active = drop_active.repeat(tok_lp.shape[0], 1)
+                                drop_max = drop_max.repeat(tok_lp.shape[0], 1)
+                            drop_ref = torch.where(new_commit, tok_lp, drop_ref)
+                            drop_active = (drop_active | new_commit) & committed
+                            cur_drop = torch.where(
+                                drop_active,
+                                drop_ref - tok_lp,
+                                torch.zeros_like(tok_lp),
+                            )
+                            drop_max = torch.maximum(drop_max, cur_drop)
+                            drop_last_lp = tok_lp
+                            row_drop = cur_drop[0]
+                            row_active = drop_active[0]
+                            n_act = int(row_active.sum())
+                            if n_act:
+                                d = row_drop[row_active]
+                                drop_step_stats.append([
+                                    int(phase2_step), n_act,
+                                    int((d > 0.3).sum()),
+                                    int((d > 0.7).sum()),
+                                    int((d > 1.5).sum()),
+                                    round(float(d.max()), 3),
+                                    round(float(d.mean()), 4),
+                                ])
+                            else:
+                                drop_step_stats.append(
+                                    [int(phase2_step), 0, 0, 0, 0, 0.0, 0.0]
+                                )
+                            drop_ref_masked = torch.where(
+                                drop_active,
+                                drop_ref,
+                                torch.full_like(drop_ref, float('-inf')),
+                            )
 
                     if smc_active and smc_log_weights is not None and not image_only:
                         # SR-SMC re-weight, then resample ancestors on ESS
@@ -3609,6 +3817,14 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled(EmuVLAModel):
                                     smc_pos_active = smc_pos_active[ancestor_idx]
                                 if smc_cap is not None:
                                     smc_cap = smc_cap[ancestor_idx]
+                                if first_commit_step is not None:
+                                    first_commit_step = first_commit_step[ancestor_idx]
+                                if drop_ref is not None:
+                                    drop_ref = drop_ref[ancestor_idx]
+                                    drop_active = drop_active[ancestor_idx]
+                                    drop_max = drop_max[ancestor_idx]
+                                if drop_ref_masked is not None:
+                                    drop_ref_masked = drop_ref_masked[ancestor_idx]
                                 chunk_pool_info['resamples'] += 1
                                 chunk_pool_info['unique_ancestors'] = int(
                                     torch.unique(ancestor_idx).numel()
@@ -3733,6 +3949,18 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled(EmuVLAModel):
                         last_token_id,
                         select_probs=select_probs,
                         pool_info=chunk_pool_info,
+                        first_commit=first_commit_step,
+                        log_image_commits=self.save_future_images,
+                        drop_info=(
+                            {
+                                'steps': drop_step_stats,
+                                'ref': drop_ref,
+                                'final_lp': drop_last_lp,
+                                'max': drop_max,
+                            }
+                            if drop_ref is not None
+                            else None
+                        ),
                     )
 
             eoa_token_index=torch.where(outputs==self.eoa_token_id)[1]
@@ -3746,6 +3974,10 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled(EmuVLAModel):
 
             boa_index=torch.where(outputs==torch.tensor(self.boa_token_id,dtype=outputs.dtype))
             eoa_index=torch.where(outputs==torch.tensor(self.eoa_token_id,dtype=outputs.dtype))
+            self._save_future_image_prediction(
+                outputs,
+                selected_particle=selected_particle,
+            )
             if self.debug_image:
                 img_index=torch.where(outputs==torch.tensor(self.img_token_id,dtype=outputs.dtype))
                 eof_index=torch.where(outputs==torch.tensor(self.eof_token_id,dtype=outputs.dtype))
@@ -3862,6 +4094,9 @@ def _denoise_phase2_shared_image(
     remdm_loop_k,
     remdm_loop_tail_freeze,
     remdm_loop_start_step,
+    remdm_loop_criterion,
+    remdm_drop_delta,
+    remdm_drop_ref,
     remdm_stats,
     smc_stats,
     smc_action_temperature,
@@ -4044,13 +4279,28 @@ def _denoise_phase2_shared_image(
                 torch.full_like(act_gen, mask_token_id),
                 act_gen,
             )
-            loop_remask = loop_remask_positions(
-                loop_current_ids,
-                clean_act_probs,
-                mask_token_id=mask_token_id,
-                eoa_token_id=151845,
-                k=remdm_loop_k,
-            )
+            if remdm_loop_criterion == 'drop':
+                if remdm_drop_ref is not None:
+                    loop_remask = drop_remask_positions(
+                        loop_current_ids,
+                        torch.log(clean_act_probs.float().clamp_min(1e-20)),
+                        remdm_drop_ref,
+                        mask_token_id=mask_token_id,
+                        eoa_token_id=151845,
+                        k=remdm_loop_k,
+                        delta=remdm_drop_delta,
+                    )
+                else:
+                    # No ledger yet (first phase-2 step): no regret evidence.
+                    loop_remask = torch.zeros_like(act_unknown)
+            else:
+                loop_remask = loop_remask_positions(
+                    loop_current_ids,
+                    clean_act_probs,
+                    mask_token_id=mask_token_id,
+                    eoa_token_id=151845,
+                    k=remdm_loop_k,
+                )
             action_masking = action_masking | loop_remask
             if remdm_stats is not None:
                 remdm_stats['remasked'] = (
@@ -4146,6 +4396,9 @@ def denoise_2phase_decoupled(
     remdm_loop_k=2,
     remdm_loop_tail_freeze=3,
     remdm_loop_start_step=0,
+    remdm_loop_criterion='lowconf',
+    remdm_drop_delta=1.5,
+    remdm_drop_ref=None,
     remdm_stats=None,
     smc_stats=None,
     smc_action_temperature=1.0,
@@ -4207,6 +4460,9 @@ def denoise_2phase_decoupled(
             remdm_loop_k,
             remdm_loop_tail_freeze,
             remdm_loop_start_step,
+            remdm_loop_criterion,
+            remdm_drop_delta,
+            remdm_drop_ref,
             remdm_stats,
             smc_stats,
             smc_action_temperature,
@@ -4400,13 +4656,34 @@ def denoise_2phase_decoupled(
                     ),
                     input_ids_gen[:, image_len + 1:],
                 )
-                loop_remask = loop_remask_positions(
-                    loop_current_ids,
-                    clean_candidate_probs[:, image_len + 1:],
-                    mask_token_id=mask_token_id,
-                    eoa_token_id=151845,
-                    k=remdm_loop_k,
-                )
+                if remdm_loop_criterion == 'drop':
+                    if remdm_drop_ref is not None:
+                        loop_remask = drop_remask_positions(
+                            loop_current_ids,
+                            torch.log(
+                                clean_candidate_probs[:, image_len + 1:]
+                                .float()
+                                .clamp_min(1e-20)
+                            ),
+                            remdm_drop_ref,
+                            mask_token_id=mask_token_id,
+                            eoa_token_id=151845,
+                            k=remdm_loop_k,
+                            delta=remdm_drop_delta,
+                        )
+                    else:
+                        # No ledger yet (first phase-2 step): no regret evidence.
+                        loop_remask = torch.zeros_like(
+                            unknown_map[:, image_len + 1:]
+                        )
+                else:
+                    loop_remask = loop_remask_positions(
+                        loop_current_ids,
+                        clean_candidate_probs[:, image_len + 1:],
+                        mask_token_id=mask_token_id,
+                        eoa_token_id=151845,
+                        k=remdm_loop_k,
+                    )
                 action_masking = action_masking | loop_remask
                 if remdm_stats is not None:
                     remdm_stats['remasked'] = (

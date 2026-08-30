@@ -15,6 +15,8 @@ reduces to one Bernoulli draw between that clean token and ``mask_token_id``.
 
 from typing import NamedTuple, Optional, Union
 
+import math
+
 import torch
 
 
@@ -652,10 +654,77 @@ def quota_preserving_forced_mask(
     return masking
 
 
+def drop_remask_positions(
+    current_ids: torch.Tensor,
+    current_logprob: torch.Tensor,
+    commit_ref: torch.Tensor,
+    *,
+    mask_token_id: int,
+    eoa_token_id: int,
+    k: int,
+    delta: float,
+) -> torch.Tensor:
+    """Select up to ``k`` committed positions whose confidence dropped > ``delta``.
+
+    Regret-based variant of :func:`loop_remask_positions`: positions are
+    ranked by the drop between their commit-time log-probability
+    (``commit_ref``; ``-inf`` marks positions without a ledger entry, e.g.
+    tokens committed this very step) and the model's current
+    log-probability, instead of by absolute confidence.  Only drops strictly
+    greater than ``delta`` are selected, so steps without regret remask
+    nothing and freshly committed low-confidence tokens are protected.  The
+    first EOA occurrence and every position at or after it stay frozen,
+    mirroring the loop criterion.
+    """
+
+    _validate_ids(current_ids, mask_token_id)
+    if isinstance(eoa_token_id, bool) or not isinstance(eoa_token_id, int):
+        raise TypeError("eoa_token_id must be an integer")
+    if isinstance(k, bool) or not isinstance(k, int):
+        raise TypeError("k must be an integer")
+    if k < 0:
+        raise ValueError("k must be non-negative")
+    if not isinstance(delta, (int, float)) or isinstance(delta, bool):
+        raise TypeError("delta must be a number")
+    if not math.isfinite(delta) or delta < 0:
+        raise ValueError("delta must be finite and non-negative")
+    for name, t in (("current_logprob", current_logprob), ("commit_ref", commit_ref)):
+        if not isinstance(t, torch.Tensor) or not t.is_floating_point():
+            raise TypeError(f"{name} must be a floating-point torch.Tensor")
+        if t.shape != current_ids.shape:
+            raise ValueError(f"{name} must have the same shape as current_ids")
+        if t.device != current_ids.device:
+            raise ValueError(f"{name} must be on the same device as current_ids")
+
+    remask = torch.zeros_like(current_ids, dtype=torch.bool)
+    seq_len = current_ids.shape[1]
+    if k == 0 or seq_len == 0:
+        return remask
+
+    positions = torch.arange(seq_len, device=current_ids.device)
+    position_grid = positions.unsqueeze(0).expand(current_ids.shape[0], -1)
+    is_eoa = current_ids.eq(eoa_token_id)
+    first_eoa = torch.where(
+        is_eoa, position_grid, torch.full_like(position_grid, seq_len)
+    ).min(dim=1).values
+    frozen = position_grid >= first_eoa.unsqueeze(1)
+
+    eligible = current_ids.ne(mask_token_id) & ~frozen
+    drop = torch.where(
+        eligible,
+        commit_ref.float() - current_logprob.float(),
+        torch.full_like(current_logprob, float("-inf"), dtype=torch.float32),
+    )
+    values, indices = drop.topk(min(k, seq_len), dim=1, largest=True)
+    remask.scatter_(1, indices, values > delta)
+    return remask
+
+
 __all__ = [
     "ReMDMCoefficients",
     "ReMDMStepOutput",
     "deferred_eoa_positions",
+    "drop_remask_positions",
     "loop_remask_positions",
     "quota_preserving_forced_mask",
     "remdm_coefficients",

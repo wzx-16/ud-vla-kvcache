@@ -539,6 +539,16 @@ def parser_args():
         help="Save rollout GIFs to the evaluation result directory without enabling debug mode.",
     )
     parser.add_argument(
+        "--save_future_images",
+        action="store_true",
+        help=(
+            "Decode and save the selected future-image prediction from every "
+            "planning call. Images are written below "
+            "<eval_log_dir>/future_images/rank_<rank>/, grouped by sequence "
+            "and subtask. Currently supported by --dis_i2a_2phase_decoupled."
+        ),
+    )
+    parser.add_argument(
         "--log_particle_stats",
         action="store_true",
         help=(
@@ -630,6 +640,31 @@ def parser_args():
             "reveal schedule commits an undisturbed backbone first. The loop "
             "window is [start_step, phase2_steps - tail_freeze); 0 preserves "
             "the previous behavior."
+        ),
+    )
+    parser.add_argument(
+        "--remdm_loop_criterion",
+        default="lowconf",
+        choices=["lowconf", "drop"],
+        help=(
+            "Loop remask ranking. 'lowconf' remasks the k lowest-confidence "
+            "committed tokens every step (always spends the budget). 'drop' "
+            "remasks up to k committed tokens whose confidence fell more "
+            "than --remdm_drop_delta nats below their commit-time value: "
+            "repairs regretted early commits, protects freshly committed "
+            "low-confidence (plan) tokens, and remasks nothing when nothing "
+            "is regretted. EOA is never remasked (its drop is universal and "
+            "carries no signal)."
+        ),
+    )
+    parser.add_argument(
+        "--remdm_drop_delta",
+        default=1.5,
+        type=float,
+        help=(
+            "Regret threshold in nats for --remdm_loop_criterion drop "
+            "(probe-calibrated: ~3-5 tokens/step exceed 1.5 in the "
+            "post-plan wave)."
         ),
     )
     parser.add_argument(
@@ -909,6 +944,11 @@ def parser_args():
         parser.error("--remdm_strategy requires --dis_i2a_2phase_decoupled")
     if args.action_argmax and not args.dis_i2a_2phase_decoupled:
         parser.error("--action_argmax requires --dis_i2a_2phase_decoupled")
+    if args.save_future_images and not args.dis_i2a_2phase_decoupled:
+        parser.error(
+            "--save_future_images currently requires "
+            "--dis_i2a_2phase_decoupled"
+        )
     if remdm_requested and dllm_requested:
         parser.error(
             "--remdm_strategy does not support the dLLM feature cache yet"
@@ -923,6 +963,10 @@ def parser_args():
         parser.error("--remdm_loop_tail_freeze must be >= 1")
     if args.remdm_loop_start_step < 0:
         parser.error("--remdm_loop_start_step must be >= 0")
+    if args.remdm_loop_criterion == "drop" and not remdm_requested:
+        parser.error("--remdm_loop_criterion drop requires --remdm_strategy loop")
+    if not math.isfinite(args.remdm_drop_delta) or args.remdm_drop_delta < 0:
+        parser.error("--remdm_drop_delta must be finite and >= 0")
     if not math.isfinite(args.remdm_temperature) or args.remdm_temperature <= 0.0:
         parser.error("--remdm_temperature must be finite and positive")
     if args.remdm_temperature_end is not None:
@@ -1030,6 +1074,7 @@ def main():
     from datetime import datetime
     eval_log_dir = os.path.join(CACHE_ROOT, f'eval_{datetime.now().strftime("%Y%m%d_%H%M")}')
     os.makedirs(eval_log_dir, exist_ok=True)
+    future_image_root = os.path.join(eval_log_dir, "future_images")
 
     args.local_rank, args.rank, args.world_size = world_info_from_env()
     global ACT_CHUNK,EP_LEN,NUM_SEQUENCES
@@ -1105,6 +1150,8 @@ def main():
             remdm_loop_k=args.remdm_loop_k,
             remdm_loop_tail_freeze=args.remdm_loop_tail_freeze,
             remdm_loop_start_step=args.remdm_loop_start_step,
+            remdm_loop_criterion=args.remdm_loop_criterion,
+            remdm_drop_delta=args.remdm_drop_delta,
             action_argmax=args.action_argmax,
             smc_particles=args.smc_particles,
             smc_resample_threshold=args.smc_resample_threshold,
@@ -1121,6 +1168,12 @@ def main():
             smc_rejuvenate_tokens=args.smc_rejuvenate_tokens,
             smc_rejuvenate_commit_cap=args.smc_rejuvenate_commit_cap,
             offload_vision_tokenizer=args.offload_vision_tokenizer,
+            save_future_images=args.save_future_images,
+            future_image_dir=(
+                os.path.join(future_image_root, f"rank_{args.rank}")
+                if args.save_future_images
+                else None
+            ),
             particle_stats_path=(
                 os.path.join(
                     eval_log_dir, f"particle_stats_rank{args.rank}.jsonl"
@@ -1160,6 +1213,9 @@ def main():
                 "eval_sr_path": sr_path,
                 "eval_result_path": result_path,
                 "eval_log_dir": eval_log_dir,
+                "future_image_dir": (
+                    future_image_root if args.save_future_images else None
+                ),
             }
             json.dump(_info, f, indent=2)
 
@@ -1281,9 +1337,20 @@ def main():
             "remdm_loop_k": int(model.remdm_loop_k),
             "remdm_loop_tail_freeze": int(model.remdm_loop_tail_freeze),
             "remdm_loop_start_step": int(model.remdm_loop_start_step),
+            "remdm_loop_criterion": str(model.remdm_loop_criterion),
+            "remdm_drop_delta": float(model.remdm_drop_delta),
             "action_argmax": bool(model.action_argmax),
             "remdm_remasks": int(model.remdm_remasks),
             "remdm_unmasks": int(model.remdm_unmasks),
+            "save_future_images": bool(
+                getattr(model, "save_future_images", False)
+            ),
+            "future_images_saved": int(
+                getattr(model, "future_images_saved", 0)
+            ),
+            "future_image_save_failures": int(
+                getattr(model, "future_image_save_failures", 0)
+            ),
         })
         print(
             "ReMDM remasks/unmasks:",
