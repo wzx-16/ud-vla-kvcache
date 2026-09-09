@@ -56,6 +56,9 @@ import math
 # The ReMDM loop sampler is shared with the LIBERO evaluation.
 sys.path.append(str(Path(__file__).absolute().parents[1] / "libero"))
 from remdm_sampler import (
+    aged_lowconf_remask_positions,
+    band_confidence_bias,
+    challenger_remask_positions,
     deferred_eoa_positions,
     drop_remask_positions,
     loop_remask_positions,
@@ -587,7 +590,15 @@ class EmuVLAModel:   # 输出仅action, 标准自回归生成
 
 class EmuVLAModel_i_ia_dis(EmuVLAModel):
     def __init__(self,emu_hub,vq_hub,vision_hub,device,raw_calvin=True,use_jacobi_generate=False,window_size=1,use_mutil_maxnewtokens=False,**kwargs):
-        super().__init__(emu_hub,vq_hub,vision_hub,device,raw_calvin,use_jacobi_generate)
+        super().__init__(
+            emu_hub,
+            vq_hub,
+            vision_hub,
+            device,
+            raw_calvin,
+            use_jacobi_generate,
+            action_tokenizer_path=kwargs.get("action_tokenizer"),
+        )
         self.window_size=window_size
         
         torch.set_printoptions(threshold=2000)
@@ -616,6 +627,7 @@ class EmuVLAModel_i_ia_dis(EmuVLAModel):
         print("use_kv_cache:",self.use_kv_cache)
 
 
+    @torch.inference_mode()
     def step(self, obs, goal):
         """Step function."""
         # preprocess observation
@@ -894,8 +906,15 @@ def _mask_by_random_topk_impl(
     generator=None,
     force_lowest_mask=None,
     transition_stats=None,
+    confidence_bias=None,
 ):
     confidence = log(probs) + temperature * gumbel_noise(probs, generator=generator)
+    if confidence_bias is not None:
+        # Committed positions carry log(finfo.max) ~ 88 nats, so a bounded
+        # bias only reorders the still-masked candidates.
+        confidence = confidence + confidence_bias.to(
+            device=confidence.device, dtype=confidence.dtype
+        )
     sorted_confidence = torch.sort(confidence, dim=-1).values
     cut_off = torch.gather(sorted_confidence, 1, mask_len.long())
     baseline_masking = confidence < cut_off
@@ -943,6 +962,7 @@ def mask_by_random_topk(
     generator=None,
     force_lowest_mask=None,
     transition_stats=None,
+    confidence_bias=None,
 ):
     return _mask_by_random_topk_impl(
         mask_len,
@@ -951,6 +971,7 @@ def mask_by_random_topk(
         generator=generator,
         force_lowest_mask=force_lowest_mask,
         transition_stats=transition_stats,
+        confidence_bias=confidence_bias,
     )
 
 def denoise(
@@ -1012,16 +1033,12 @@ def denoise(
     logits = logits[:, -(seq_len + 1):-1, :]  # [1, 817, 184622]  不需要考虑前面的无噪image
     logits = logits.float()
     # print("logits.shape:", logits.shape)
+    # In-place -inf restriction: bit-identical to the former `logits += {0,-inf}` masks
+    # but avoids two full-vocab temporaries that OOM the 24 GB cards.
     if allowed_action_token_ids is not None:
-        mask = torch.full_like(logits[:,-70:,:], float('-inf'))
-        allowed_action_token_ids_tensor = torch.tensor(allowed_action_token_ids, device=logits.device)  # (vocab_size, )
-        mask[:,:,allowed_action_token_ids_tensor]=0
-        logits[:,-70:,:] += mask
+        _restrict_logits_to_allowed_ids_(logits[:,-70:,:], allowed_action_token_ids)
     if allowed_image_token_ids is not None:
-        mask = torch.full_like(logits[:,:-70,:], float('-inf'))
-        allowed_image_token_ids_tensor = torch.tensor(allowed_image_token_ids, device=logits.device)  # (vocab_size, )
-        mask[:,:,allowed_image_token_ids_tensor]=0
-        logits[:,:-70,:] += mask
+        _restrict_logits_to_allowed_ids_(logits[:,:-70,:], allowed_image_token_ids)
     probs = logits.softmax(dim=-1)
     sampled = probs.reshape(-1, logits.size(-1))#(b*seq,vocabsize)
     top_k=None
@@ -1523,6 +1540,7 @@ def _cached_suffix_attention_mask(model, cached_prefix_input_ids, cached_input_i
     return torch.ones_like(full_input_ids)
 
 
+@torch.no_grad()
 def prepare_denoise_kv_cache(model, prefix_input_ids):
     if prefix_input_ids.shape[1] < 2:
         return None
@@ -1544,6 +1562,7 @@ def prepare_denoise_kv_cache(model, prefix_input_ids):
         'bridge_input_ids': bridge_input_ids,
     }
 
+@torch.no_grad()
 def prepare_denoise_kv_cache_full(model, prefix_input_ids):
     """Cache the complete conditioning prefix for phase-2 dLLM caching.
 
@@ -2282,6 +2301,7 @@ def mask_by_random_topk(
     generator=None,
     force_lowest_mask=None,
     transition_stats=None,
+    confidence_bias=None,
 ):
     return _mask_by_random_topk_impl(
         mask_len,
@@ -2290,7 +2310,82 @@ def mask_by_random_topk(
         generator=generator,
         force_lowest_mask=force_lowest_mask,
         transition_stats=transition_stats,
+        confidence_bias=confidence_bias,
     )
+
+
+def _loop_remask_select(
+    current_ids,
+    held_probs,
+    *,
+    criterion,
+    k,
+    mask_token_id,
+    drop_ref=None,
+    drop_delta=1.5,
+    best_logprob=None,
+    challenger_margin=1.0,
+    commit_age=None,
+    min_age=0,
+    aux_lowconf_k=0,
+):
+    """Loop-remask positions for one phase-2 step under the configured criterion.
+
+    ``held_probs`` is the model's current probability of the token each
+    action slot holds.  Ledger-based criteria (drop needs ``drop_ref``, the
+    age gates need ``commit_age``) select nothing until their ledger exists,
+    i.e. on the first phase-2 step.  ``aux_lowconf_k`` adds an age-gated
+    lowest-confidence budget on top of any primary criterion.
+    """
+    held_logprob = torch.log(held_probs.float().clamp_min(1e-20))
+    if criterion == 'drop':
+        if drop_ref is None:
+            remask = torch.zeros_like(current_ids, dtype=torch.bool)
+        else:
+            remask = drop_remask_positions(
+                current_ids,
+                held_logprob,
+                drop_ref,
+                mask_token_id=mask_token_id,
+                eoa_token_id=151845,
+                k=k,
+                delta=drop_delta,
+            )
+    elif criterion == 'challenger':
+        if best_logprob is None or (min_age > 0 and commit_age is None):
+            remask = torch.zeros_like(current_ids, dtype=torch.bool)
+        else:
+            remask = challenger_remask_positions(
+                current_ids,
+                held_logprob,
+                best_logprob,
+                mask_token_id=mask_token_id,
+                eoa_token_id=151845,
+                k=k,
+                margin=challenger_margin,
+                commit_age=commit_age,
+                min_age=min_age,
+            )
+    else:
+        remask = loop_remask_positions(
+            current_ids,
+            held_probs,
+            mask_token_id=mask_token_id,
+            eoa_token_id=151845,
+            k=k,
+        )
+    if aux_lowconf_k > 0 and commit_age is not None:
+        remask = remask | aged_lowconf_remask_positions(
+            current_ids,
+            held_probs,
+            commit_age,
+            mask_token_id=mask_token_id,
+            eoa_token_id=151845,
+            k=aux_lowconf_k,
+            min_age=min_age,
+            exclude=remask,
+        )
+    return remask
 
 
 def _restrict_logits_to_allowed_ids_(logits, allowed_token_ids):
@@ -2683,6 +2778,37 @@ def denoise_2phase_dllm_cached(
     )
 
 
+def _resolve_image_horizon(image_horizon, total_steps):
+    """Resolve the last image-reveal call without changing the action budget."""
+    if image_horizon is None:
+        return total_steps
+    if (
+        isinstance(image_horizon, bool)
+        or not isinstance(image_horizon, int)
+        or not 1 <= image_horizon <= total_steps
+    ):
+        raise ValueError("image_horizon must be an integer in [1, steps] or None")
+    return image_horizon
+
+
+def _image_noise_schedule_for_step(mask_schedule, step, total_steps, image_horizon):
+    """Change only image reveal timing; keep the original temperature/RNG path.
+
+    The denoisers still receive their original total-step ratio, used for
+    ranking-temperature decay. Actions use their separate phase-2 schedule.
+    Returning the original callable for the default horizon preserves the
+    existing tensor arithmetic exactly.
+    """
+    if image_horizon == total_steps:
+        return mask_schedule
+    image_ratio = min(1.0 * (step + 1) / image_horizon, 1.0)
+
+    def image_schedule(_ratio):
+        return mask_schedule(torch.tensor(image_ratio))
+
+    return image_schedule
+
+
 class EmuVLAModel_i_ia_dis_2phase_decoupled(EmuVLAModel):
     def __init__(self,emu_hub,vq_hub,vision_hub,device,raw_calvin=True,use_jacobi_generate=False,window_size=1,use_mutil_maxnewtokens=False,**kwargs):
         super().__init__(
@@ -2707,6 +2833,10 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled(EmuVLAModel):
         self.image_steps_phase1=kwargs.get("image_steps_phase1",32)
         self.action_steps=kwargs.get("action_steps",28)
         self.image_steps=kwargs.get("image_steps",self.image_steps_phase1*2)
+        # Independent image completion call; phase-2 action timing is unchanged.
+        self.image_horizon = _resolve_image_horizon(
+            kwargs.get("image_horizon"), self.steps
+        )
         # Mask schedule for the phase-2 ACTION region only (image keeps cosine).
         # FAST tokens are DCT coefficients ordered low->high frequency, so a
         # front-loaded reveal (e.g. custom, or pow0.75 / pow0.5: many commits
@@ -2764,15 +2894,50 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled(EmuVLAModel):
             kwargs.get("remdm_loop_criterion", "lowconf")
         )
         self.remdm_drop_delta = float(kwargs.get("remdm_drop_delta", 1.5))
+        self.remdm_challenger_margin = float(
+            kwargs.get("remdm_challenger_margin", 1.0)
+        )
+        self.remdm_aux_lowconf_k = int(kwargs.get("remdm_aux_lowconf_k", 0))
+        self.remdm_min_age = int(kwargs.get("remdm_min_age", 3))
+        self.action_reveal_order = str(
+            kwargs.get("action_reveal_order", "confidence")
+        )
+        self.action_band_bonus = float(kwargs.get("action_band_bonus", 25.0))
+        _bands = kwargs.get("action_bands", (14, 35))
+        if isinstance(_bands, str):
+            _bands = tuple(int(b) for b in _bands.split(",") if b.strip())
+        self.action_bands = tuple(int(b) for b in _bands)
         self.action_argmax = bool(kwargs.get("action_argmax", False))
         if self.remdm_strategy not in {"none", "loop"}:
             raise ValueError("remdm_strategy must be one of: none, loop")
-        if self.remdm_loop_criterion not in {"lowconf", "drop"}:
+        if self.remdm_loop_criterion not in {"lowconf", "drop", "challenger"}:
             raise ValueError(
-                "remdm_loop_criterion must be 'lowconf' or 'drop'"
+                "remdm_loop_criterion must be 'lowconf', 'drop' or 'challenger'"
             )
         if not math.isfinite(self.remdm_drop_delta) or self.remdm_drop_delta < 0:
             raise ValueError("remdm_drop_delta must be finite and >= 0")
+        if (
+            not math.isfinite(self.remdm_challenger_margin)
+            or self.remdm_challenger_margin < 0
+        ):
+            raise ValueError("remdm_challenger_margin must be finite and >= 0")
+        if self.remdm_aux_lowconf_k < 0:
+            raise ValueError("remdm_aux_lowconf_k must be >= 0")
+        if self.remdm_min_age < 0:
+            raise ValueError("remdm_min_age must be >= 0")
+        if self.action_reveal_order not in {"confidence", "coarse_to_fine"}:
+            raise ValueError(
+                "action_reveal_order must be 'confidence' or 'coarse_to_fine'"
+            )
+        # Coarse-to-fine: FAST tokens are low->high frequency by position, so
+        # a band bonus makes the plan (band 0) commit before the details.
+        self.action_band_bias = (
+            band_confidence_bias(
+                69, self.action_bands, self.action_band_bonus, device=self.device
+            )
+            if self.action_reveal_order == "coarse_to_fine"
+            else None
+        )
         if (
             not math.isfinite(self.remdm_temperature)
             or self.remdm_temperature <= 0.0
@@ -2991,6 +3156,7 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled(EmuVLAModel):
         print("self.use_jacobi_generate:",self.use_jacobi_generate)
         print("self.image_steps_phase1:",self.image_steps_phase1)
         print("self.image_steps:",self.image_steps)
+        print("self.image_horizon:", self.image_horizon)
         print("action_noise_schedule:",self.action_noise_schedule)
         print(
             "defer_eoa_until_phase2_step:",
@@ -3446,6 +3612,8 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled(EmuVLAModel):
             drop_last_lp = None
             drop_ref_masked = None
             drop_step_stats = []
+            last_commit_step = None
+            commit_age_next = None
             chunk_pool_info = {
                 'resamples': 0,
                 'unique_ancestors': None,
@@ -3457,7 +3625,8 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled(EmuVLAModel):
                 if (
                     smc_active
                     or self.particle_stats_path is not None
-                    or self.remdm_loop_criterion == 'drop'
+                    or self.remdm_loop_criterion in ('drop', 'challenger')
+                    or self.remdm_aux_lowconf_k > 0
                 )
                 else None
             )
@@ -3475,7 +3644,9 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled(EmuVLAModel):
                     ratio = 1.0 * (step + 1) / total_steps
                     image_only = (step < self.image_steps_phase1)
                     phase2_step = step - self.image_steps_phase1 if not image_only else None
-                    noise_schedule = mask_schedule
+                    noise_schedule = _image_noise_schedule_for_step(
+                        mask_schedule, step, total_steps, self.image_horizon
+                    )
                     if smc_active and not image_only and input_ids.shape[0] == 1:
                         # SR-SMC fork at phase-2 start: per-particle suffix
                         # state, shared read-only prefix KV via broadcast
@@ -3592,6 +3763,11 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled(EmuVLAModel):
                                 remdm_loop_criterion=self.remdm_loop_criterion,
                                 remdm_drop_delta=self.remdm_drop_delta,
                                 remdm_drop_ref=drop_ref_masked,
+                                remdm_challenger_margin=self.remdm_challenger_margin,
+                                remdm_aux_lowconf_k=self.remdm_aux_lowconf_k,
+                                remdm_min_age=self.remdm_min_age,
+                                remdm_commit_age=commit_age_next,
+                                action_band_bias=self.action_band_bias,
                                 remdm_stats=remdm_step_stats,
                                 smc_stats=smc_step_stats,
                                 smc_action_temperature=self.smc_action_temperature,
@@ -3684,6 +3860,24 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled(EmuVLAModel):
                                 drop_active,
                                 drop_ref,
                                 torch.full_like(drop_ref, float('-inf')),
+                            )
+                            # Last-commit ledger for the age gates: age at the
+                            # next step = (phase2_step + 1) - last commit step.
+                            if last_commit_step is None:
+                                last_commit_step = torch.full_like(
+                                    new_commit, -(10 ** 6), dtype=torch.long
+                                )
+                            elif last_commit_step.shape[0] != new_commit.shape[0]:
+                                last_commit_step = last_commit_step.repeat(
+                                    new_commit.shape[0], 1
+                                )
+                            last_commit_step = torch.where(
+                                new_commit,
+                                torch.full_like(last_commit_step, int(phase2_step)),
+                                last_commit_step,
+                            )
+                            commit_age_next = (
+                                int(phase2_step) + 1 - last_commit_step
                             )
 
                     if smc_active and smc_log_weights is not None and not image_only:
@@ -3825,6 +4019,10 @@ class EmuVLAModel_i_ia_dis_2phase_decoupled(EmuVLAModel):
                                     drop_max = drop_max[ancestor_idx]
                                 if drop_ref_masked is not None:
                                     drop_ref_masked = drop_ref_masked[ancestor_idx]
+                                if last_commit_step is not None:
+                                    last_commit_step = last_commit_step[ancestor_idx]
+                                if commit_age_next is not None:
+                                    commit_age_next = commit_age_next[ancestor_idx]
                                 chunk_pool_info['resamples'] += 1
                                 chunk_pool_info['unique_ancestors'] = int(
                                     torch.unique(ancestor_idx).numel()
@@ -4102,6 +4300,11 @@ def _denoise_phase2_shared_image(
     smc_action_temperature,
     smc_commit_cap,
     action_argmax,
+    remdm_challenger_margin=1.0,
+    remdm_aux_lowconf_k=0,
+    remdm_min_age=0,
+    remdm_commit_age=None,
+    action_band_bias=None,
 ):
     """Phase-2 step with one shared image trajectory and per-particle actions.
 
@@ -4193,7 +4396,9 @@ def _denoise_phase2_shared_image(
         phase2_total,
         remdm_loop_tail_freeze,
     )
-    if remdm_strategy != 'none' and step_remdm_temperature != 1.0:
+    # Action tempering is independent of the remask strategy so a
+    # --remdm_strategy none baseline can share the loop runs' temperature.
+    if step_remdm_temperature != 1.0:
         action_logits.div_(step_remdm_temperature)
     if smc_stats is not None and smc_action_temperature != 1.0:
         action_logits.div_(smc_action_temperature)
@@ -4260,6 +4465,7 @@ def _denoise_phase2_shared_image(
             else None
         ),
         transition_stats=remdm_stats,
+        confidence_bias=action_band_bias,
     )
 
     if remdm_strategy == 'loop':
@@ -4279,28 +4485,24 @@ def _denoise_phase2_shared_image(
                 torch.full_like(act_gen, mask_token_id),
                 act_gen,
             )
-            if remdm_loop_criterion == 'drop':
-                if remdm_drop_ref is not None:
-                    loop_remask = drop_remask_positions(
-                        loop_current_ids,
-                        torch.log(clean_act_probs.float().clamp_min(1e-20)),
-                        remdm_drop_ref,
-                        mask_token_id=mask_token_id,
-                        eoa_token_id=151845,
-                        k=remdm_loop_k,
-                        delta=remdm_drop_delta,
-                    )
-                else:
-                    # No ledger yet (first phase-2 step): no regret evidence.
-                    loop_remask = torch.zeros_like(act_unknown)
-            else:
-                loop_remask = loop_remask_positions(
-                    loop_current_ids,
-                    clean_act_probs,
-                    mask_token_id=mask_token_id,
-                    eoa_token_id=151845,
-                    k=remdm_loop_k,
-                )
+            loop_remask = _loop_remask_select(
+                loop_current_ids,
+                clean_act_probs,
+                criterion=remdm_loop_criterion,
+                k=remdm_loop_k,
+                mask_token_id=mask_token_id,
+                drop_ref=remdm_drop_ref,
+                drop_delta=remdm_drop_delta,
+                best_logprob=(
+                    torch.log(act_probs.max(dim=-1).values.float().clamp_min(1e-20))
+                    if remdm_loop_criterion == 'challenger'
+                    else None
+                ),
+                challenger_margin=remdm_challenger_margin,
+                commit_age=remdm_commit_age,
+                min_age=remdm_min_age,
+                aux_lowconf_k=remdm_aux_lowconf_k,
+            )
             action_masking = action_masking | loop_remask
             if remdm_stats is not None:
                 remdm_stats['remasked'] = (
@@ -4406,6 +4608,11 @@ def denoise_2phase_decoupled(
     smc_shared_image=False,
     action_argmax=False,
     defer_eoa_until_phase2_step=0,
+    remdm_challenger_margin=1.0,
+    remdm_aux_lowconf_k=0,
+    remdm_min_age=0,
+    remdm_commit_age=None,
+    action_band_bias=None,
 ):
     eoa_index=None
     # Per-row EOA scan so batched SMC particles never mask each other's tails
@@ -4468,6 +4675,11 @@ def denoise_2phase_decoupled(
             smc_action_temperature,
             smc_commit_cap,
             action_argmax,
+            remdm_challenger_margin=remdm_challenger_margin,
+            remdm_aux_lowconf_k=remdm_aux_lowconf_k,
+            remdm_min_age=remdm_min_age,
+            remdm_commit_age=remdm_commit_age,
+            action_band_bias=action_band_bias,
         )
     if use_kv_cache:
         if kv_attention_mask is None:
@@ -4536,7 +4748,7 @@ def denoise_2phase_decoupled(
             phase2_total,
             remdm_loop_tail_freeze,
         )
-        if remdm_strategy != 'none' and step_remdm_temperature != 1.0:
+        if step_remdm_temperature != 1.0:
             logits[:, image_len + 1:, :].div_(step_remdm_temperature)
         # SMC action tempering is likewise action-only and independent of the
         # ReMDM flag, so SMC-only runs can still control sampling sharpness.
@@ -4583,7 +4795,7 @@ def denoise_2phase_decoupled(
         action_masking = torch.ones_like(unknown_map[:, image_len+1:])
     else:
         # Phase 2: image and action each denoise via independent mask_by_random_topk.
-        # image_ratio: from 0 to 1 over total_steps (same as before)
+        # Image reveal may finish early when an image_horizon is configured.
         # action_ratio: from 0 to 1 over phase2 steps (starts at 0 when phase2 begins)
         image_mask_len = (image_len * mask_ratio).floor().unsqueeze(0).to(logits.device)
         if phase2_total and phase2_total > 0:
@@ -4630,6 +4842,7 @@ def denoise_2phase_decoupled(
                 else None
             ),
             transition_stats=remdm_stats,
+            confidence_bias=action_band_bias,
         )
         if remdm_strategy == 'loop':
             # MaskGIT-style ReMDM loop (paper App. D.4): keep the
@@ -4656,34 +4869,27 @@ def denoise_2phase_decoupled(
                     ),
                     input_ids_gen[:, image_len + 1:],
                 )
-                if remdm_loop_criterion == 'drop':
-                    if remdm_drop_ref is not None:
-                        loop_remask = drop_remask_positions(
-                            loop_current_ids,
-                            torch.log(
-                                clean_candidate_probs[:, image_len + 1:]
-                                .float()
-                                .clamp_min(1e-20)
-                            ),
-                            remdm_drop_ref,
-                            mask_token_id=mask_token_id,
-                            eoa_token_id=151845,
-                            k=remdm_loop_k,
-                            delta=remdm_drop_delta,
+                loop_remask = _loop_remask_select(
+                    loop_current_ids,
+                    clean_candidate_probs[:, image_len + 1:],
+                    criterion=remdm_loop_criterion,
+                    k=remdm_loop_k,
+                    mask_token_id=mask_token_id,
+                    drop_ref=remdm_drop_ref,
+                    drop_delta=remdm_drop_delta,
+                    best_logprob=(
+                        torch.log(
+                            probs[:, image_len + 1:, :].max(dim=-1).values
+                            .float().clamp_min(1e-20)
                         )
-                    else:
-                        # No ledger yet (first phase-2 step): no regret evidence.
-                        loop_remask = torch.zeros_like(
-                            unknown_map[:, image_len + 1:]
-                        )
-                else:
-                    loop_remask = loop_remask_positions(
-                        loop_current_ids,
-                        clean_candidate_probs[:, image_len + 1:],
-                        mask_token_id=mask_token_id,
-                        eoa_token_id=151845,
-                        k=remdm_loop_k,
-                    )
+                        if remdm_loop_criterion == 'challenger'
+                        else None
+                    ),
+                    challenger_margin=remdm_challenger_margin,
+                    commit_age=remdm_commit_age,
+                    min_age=remdm_min_age,
+                    aux_lowconf_k=remdm_aux_lowconf_k,
+                )
                 action_masking = action_masking | loop_remask
                 if remdm_stats is not None:
                     remdm_stats['remasked'] = (

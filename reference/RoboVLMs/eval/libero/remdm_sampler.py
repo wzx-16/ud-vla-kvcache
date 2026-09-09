@@ -13,7 +13,7 @@ parameterization used by masked diffusion models.  The ReMDM posterior then
 reduces to one Bernoulli draw between that clean token and ``mask_token_id``.
 """
 
-from typing import NamedTuple, Optional, Union
+from typing import NamedTuple, Optional, Sequence, Union
 
 import math
 
@@ -720,9 +720,210 @@ def drop_remask_positions(
     return remask
 
 
+def _committed_unfrozen(
+    current_ids: torch.Tensor, mask_token_id: int, eoa_token_id: int
+) -> torch.Tensor:
+    """Committed positions strictly before the row's first EOA (EOA itself frozen)."""
+    seq_len = current_ids.shape[1]
+    positions = torch.arange(seq_len, device=current_ids.device)
+    position_grid = positions.unsqueeze(0).expand(current_ids.shape[0], -1)
+    is_eoa = current_ids.eq(eoa_token_id)
+    first_eoa = torch.where(
+        is_eoa, position_grid, torch.full_like(position_grid, seq_len)
+    ).min(dim=1).values
+    frozen = position_grid >= first_eoa.unsqueeze(1)
+    return current_ids.ne(mask_token_id) & ~frozen
+
+
+def _check_age_inputs(
+    current_ids: torch.Tensor,
+    commit_age: Optional[torch.Tensor],
+    min_age: int,
+) -> None:
+    if isinstance(min_age, bool) or not isinstance(min_age, int):
+        raise TypeError("min_age must be an integer")
+    if min_age < 0:
+        raise ValueError("min_age must be non-negative")
+    if commit_age is not None:
+        if not isinstance(commit_age, torch.Tensor) or commit_age.dtype not in _INTEGER_DTYPES:
+            raise TypeError("commit_age must be an integer torch.Tensor")
+        if commit_age.shape != current_ids.shape:
+            raise ValueError("commit_age must have the same shape as current_ids")
+        if commit_age.device != current_ids.device:
+            raise ValueError("commit_age must be on the same device as current_ids")
+
+
+def challenger_remask_positions(
+    current_ids: torch.Tensor,
+    held_logprob: torch.Tensor,
+    best_logprob: torch.Tensor,
+    *,
+    mask_token_id: int,
+    eoa_token_id: int,
+    k: int,
+    margin: float,
+    commit_age: Optional[torch.Tensor] = None,
+    min_age: int = 0,
+) -> torch.Tensor:
+    """Select up to ``k`` committed positions the model would now decide differently.
+
+    A position is a candidate when the current best alternative beats the
+    held token by more than ``margin`` nats: ``best_logprob - held_logprob >
+    margin`` (the held token being the argmax gives 0 and is never selected).
+    Unlike :func:`drop_remask_positions`, which measures a token against its
+    own commit-time probability, this measures it against the field, so a
+    token that was committed at moderate confidence and has since been
+    overtaken is caught even if its own probability barely moved.  Because
+    commits are multinomial samples, non-argmax tokens can be challenged the
+    step after they land; ``min_age`` (steps since the position's last
+    commit, from ``commit_age``) restricts selection to tokens that have had
+    time to gather context.  The first EOA and its suffix stay frozen.
+    """
+
+    _validate_ids(current_ids, mask_token_id)
+    if isinstance(eoa_token_id, bool) or not isinstance(eoa_token_id, int):
+        raise TypeError("eoa_token_id must be an integer")
+    if isinstance(k, bool) or not isinstance(k, int):
+        raise TypeError("k must be an integer")
+    if k < 0:
+        raise ValueError("k must be non-negative")
+    if not isinstance(margin, (int, float)) or isinstance(margin, bool):
+        raise TypeError("margin must be a number")
+    if not math.isfinite(margin) or margin < 0:
+        raise ValueError("margin must be finite and non-negative")
+    for name, t in (("held_logprob", held_logprob), ("best_logprob", best_logprob)):
+        if not isinstance(t, torch.Tensor) or not t.is_floating_point():
+            raise TypeError(f"{name} must be a floating-point torch.Tensor")
+        if t.shape != current_ids.shape:
+            raise ValueError(f"{name} must have the same shape as current_ids")
+        if t.device != current_ids.device:
+            raise ValueError(f"{name} must be on the same device as current_ids")
+    _check_age_inputs(current_ids, commit_age, min_age)
+
+    remask = torch.zeros_like(current_ids, dtype=torch.bool)
+    seq_len = current_ids.shape[1]
+    if k == 0 or seq_len == 0:
+        return remask
+
+    eligible = _committed_unfrozen(current_ids, mask_token_id, eoa_token_id)
+    if commit_age is not None and min_age > 0:
+        eligible = eligible & (commit_age >= min_age)
+    gap = torch.where(
+        eligible,
+        best_logprob.float() - held_logprob.float(),
+        torch.full_like(held_logprob, float("-inf"), dtype=torch.float32),
+    )
+    values, indices = gap.topk(min(k, seq_len), dim=1, largest=True)
+    remask.scatter_(1, indices, values > margin)
+    return remask
+
+
+def aged_lowconf_remask_positions(
+    current_ids: torch.Tensor,
+    committed_probs: torch.Tensor,
+    commit_age: torch.Tensor,
+    *,
+    mask_token_id: int,
+    eoa_token_id: int,
+    k: int,
+    min_age: int,
+    exclude: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Lowest-confidence remask restricted to tokens committed >= ``min_age`` steps ago.
+
+    Same ranking as :func:`loop_remask_positions` but with the age gate that
+    gives freshly (re-)committed tokens a few steps of context before they can
+    be remasked again, which is what keeps the criterion from re-remasking the
+    same flat positions every step.  ``exclude`` removes positions already
+    chosen by another criterion so the budgets do not overlap.  The first EOA
+    and its suffix stay frozen.
+    """
+
+    _validate_ids(current_ids, mask_token_id)
+    if isinstance(eoa_token_id, bool) or not isinstance(eoa_token_id, int):
+        raise TypeError("eoa_token_id must be an integer")
+    if isinstance(k, bool) or not isinstance(k, int):
+        raise TypeError("k must be an integer")
+    if k < 0:
+        raise ValueError("k must be non-negative")
+    if not isinstance(committed_probs, torch.Tensor) or not committed_probs.is_floating_point():
+        raise TypeError("committed_probs must be a floating-point torch.Tensor")
+    if committed_probs.shape != current_ids.shape:
+        raise ValueError("committed_probs must have the same shape as current_ids")
+    if committed_probs.device != current_ids.device:
+        raise ValueError("committed_probs must be on the same device as current_ids")
+    if commit_age is None:
+        raise TypeError("commit_age is required")
+    _check_age_inputs(current_ids, commit_age, min_age)
+    if exclude is not None:
+        if not isinstance(exclude, torch.Tensor) or exclude.dtype != torch.bool:
+            raise TypeError("exclude must be a boolean torch.Tensor")
+        if exclude.shape != current_ids.shape:
+            raise ValueError("exclude must have the same shape as current_ids")
+
+    remask = torch.zeros_like(current_ids, dtype=torch.bool)
+    seq_len = current_ids.shape[1]
+    if k == 0 or seq_len == 0:
+        return remask
+
+    eligible = _committed_unfrozen(current_ids, mask_token_id, eoa_token_id)
+    eligible = eligible & (commit_age >= min_age)
+    if exclude is not None:
+        eligible = eligible & ~exclude
+    confidence = torch.where(
+        eligible,
+        committed_probs.float(),
+        torch.full_like(committed_probs, float("inf"), dtype=torch.float32),
+    )
+    values, indices = confidence.topk(min(k, seq_len), dim=1, largest=False)
+    remask.scatter_(1, indices, torch.isfinite(values))
+    return remask
+
+
+def band_confidence_bias(
+    seq_len: int,
+    boundaries: Sequence[int],
+    bonus: float,
+    *,
+    device: Optional[torch.device] = None,
+) -> torch.Tensor:
+    """Per-position additive log-confidence bias for a coarse-to-fine reveal order.
+
+    Positions are split into bands at ``boundaries`` (e.g. ``(14, 35)`` gives
+    bands ``[0,14)``, ``[14,35)``, ``[35,seq_len)``); band ``j`` receives
+    ``bonus * (n_bands - 1 - j)``, so the reveal ranking prefers lower bands
+    and keeps confidence order inside a band.  With ``bonus`` above the
+    log-probability spread the order is effectively band-sequential; smaller
+    values give a soft preference.  Returned as ``[1, seq_len]`` float32.
+    """
+
+    if isinstance(seq_len, bool) or not isinstance(seq_len, int) or seq_len <= 0:
+        raise ValueError("seq_len must be a positive integer")
+    if not isinstance(bonus, (int, float)) or isinstance(bonus, bool):
+        raise TypeError("bonus must be a number")
+    if not math.isfinite(bonus) or bonus < 0:
+        raise ValueError("bonus must be finite and non-negative")
+    bounds = [int(b) for b in boundaries]
+    if any(isinstance(b, bool) for b in boundaries):
+        raise TypeError("boundaries must be integers")
+    if bounds != sorted(bounds) or len(set(bounds)) != len(bounds):
+        raise ValueError("boundaries must be strictly increasing")
+    if any(not 0 < b < seq_len for b in bounds):
+        raise ValueError("boundaries must lie strictly inside (0, seq_len)")
+    n_bands = len(bounds) + 1
+    band = torch.zeros(seq_len, dtype=torch.long, device=device)
+    for b in bounds:
+        band[b:] += 1
+    bias = (n_bands - 1 - band).to(torch.float32) * float(bonus)
+    return bias.unsqueeze(0)
+
+
 __all__ = [
     "ReMDMCoefficients",
     "ReMDMStepOutput",
+    "aged_lowconf_remask_positions",
+    "band_confidence_bias",
+    "challenger_remask_positions",
     "deferred_eoa_positions",
     "drop_remask_positions",
     "loop_remask_positions",

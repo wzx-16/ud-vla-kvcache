@@ -91,7 +91,7 @@ import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel as DDP
 # from robovlms.utils.config_utils import load_config
 # from model_wrapper import CustomModel
-from eval_utils import print_and_save
+from eval_utils import print_and_save, write_overall_success_rate
 from model_wrapper_emu import EmuVLAModel,EmuVLAModel_i_ia,EmuVLAModel_i_aia
 from model_wrapper_emu_dis import EmuVLAModel_i_ia_dis,EmuVLAModel_i_ia_dis_2stage,EmuVLAModel_i_ia_dis_2phase_decoupled
 # from model_wrapper_emu_dis_kv import EmuVLAModel_i_ia_dis_kv
@@ -191,6 +191,7 @@ def evaluate_policy(
     calvin_conf_path=None,
     save_gifs=False,
     sequence_indices=None,
+    sequence_seed=None,
 ):
     """Run this function to evaluate a model on the CALVIN challenge."""
     conf_dir = _resolve_calvin_conf_path(calvin_conf_path)
@@ -229,6 +230,10 @@ def evaluate_policy(
 
     local_i = 0
     for sequence_i, (initial_state, eval_sequence) in indexed_sequences:
+        if sequence_seed is not None:
+            # Stable across rank assignments and resumed subsets.
+            seed_everything(sequence_seed + sequence_i, workers=True)
+        sequence_started = time.perf_counter()
         result = evaluate_sequence(
             env,
             model,
@@ -244,6 +249,15 @@ def evaluate_policy(
             save_gifs=save_gifs,
         )
         results.append(result)
+        record = {
+            "sequence_id": int(sequence_i), "result": int(result),
+            "tasks": list(eval_sequence), "rank": int(rank),
+            "seconds": time.perf_counter() - sequence_started,
+            "sequence_seed": None if sequence_seed is None else sequence_seed + sequence_i,
+        }
+        with open(os.path.join(eval_log_dir, f"sequence_outcomes_rank{rank}.jsonl"), "a") as stream:
+            stream.write(json.dumps(record) + "\n")
+        print("[sequence_outcome] " + json.dumps(record), flush=True)
         if not debug:
             success_list = count_success(results)
             with open(eval_sr_path, "a") as f:
@@ -574,6 +588,12 @@ def parser_args():
     parser.add_argument("--debug_model", action="store_true")
     parser.add_argument("--diverse_inst", action="store_true")
     parser.add_argument("--CACHE_ROOT", type=str, default='./logs/calvin_exp_main/univla_calvin_abcd_video')
+    parser.add_argument("--eval_output_dir", type=str, default=None,
+                        help="Exact output directory shared by all ranks; default creates a dated directory.")
+    parser.add_argument("--sequence_seed", type=int, default=None,
+                        help="Optional seed base plus original sequence ID, independent of rank assignment.")
+    parser.add_argument("--log_action_validity", action="store_true",
+                        help="Record FAST coefficient counts and invalid Unicode without changing actions.")
     parser.add_argument("--calvin_conf_path", type=str, default=None)
     parser.add_argument("--action_tokenizer", type=str, default="/root/autodl-tmp/projects/UD-VLA/pretrain/fast_calvin_abcd_a10_s50")
     parser.add_argument("--num_sequences", default=500, type=int, help="number of CALVIN sequences to evaluate")
@@ -588,6 +608,8 @@ def parser_args():
     parser.add_argument("--dis_i2a_2stage", action="store_true")
     parser.add_argument("--dis_i2a_2phase_decoupled", action="store_true")
     parser.add_argument("--image_steps_phase1", default=32, type=int, help="Phase 1 steps (image denoising only)")
+    parser.add_argument("--image_horizon", default=None, type=int,
+                        help="Complete image masking at this joint denoising call; default uses --steps.")
     parser.add_argument("--action_noise_schedule", default="cosine", type=str,
             help="Mask schedule for the phase-2 action region: cosine|linear|pow{K}|sigmoid|custom. "
                  "custom reveals ceil(70/T) tokens/step early then one fewer late, sized to the "
@@ -645,7 +667,7 @@ def parser_args():
     parser.add_argument(
         "--remdm_loop_criterion",
         default="lowconf",
-        choices=["lowconf", "drop"],
+        choices=["lowconf", "drop", "challenger"],
         help=(
             "Loop remask ranking. 'lowconf' remasks the k lowest-confidence "
             "committed tokens every step (always spends the budget). 'drop' "
@@ -653,8 +675,10 @@ def parser_args():
             "than --remdm_drop_delta nats below their commit-time value: "
             "repairs regretted early commits, protects freshly committed "
             "low-confidence (plan) tokens, and remasks nothing when nothing "
-            "is regretted. EOA is never remasked (its drop is universal and "
-            "carries no signal)."
+            "is regretted. 'challenger' remasks up to k committed tokens that "
+            "the current best alternative beats by more than "
+            "--remdm_challenger_margin nats (age-gated by --remdm_min_age). "
+            "EOA is never remasked (its drop is universal and carries no signal)."
         ),
     )
     parser.add_argument(
@@ -665,6 +689,68 @@ def parser_args():
             "Regret threshold in nats for --remdm_loop_criterion drop "
             "(probe-calibrated: ~3-5 tokens/step exceed 1.5 in the "
             "post-plan wave)."
+        ),
+    )
+    parser.add_argument(
+        "--remdm_challenger_margin",
+        default=1.0,
+        type=float,
+        help=(
+            "Margin in nats by which the current argmax must beat the held "
+            "token for --remdm_loop_criterion challenger (held == argmax gives 0)."
+        ),
+    )
+    parser.add_argument(
+        "--remdm_aux_lowconf_k",
+        default=0,
+        type=int,
+        help=(
+            "Extra loop budget: additionally remask up to this many lowest-"
+            "confidence committed tokens whose last commit is at least "
+            "--remdm_min_age steps old (on top of the primary criterion; "
+            "positions already selected are excluded). 0 disables."
+        ),
+    )
+    parser.add_argument(
+        "--remdm_min_age",
+        default=3,
+        type=int,
+        help=(
+            "Age gate (phase-2 steps since a position's last commit) for the "
+            "challenger criterion and --remdm_aux_lowconf_k; keeps freshly "
+            "(re-)committed tokens from being remasked before they gather "
+            "context. 0 disables the gate."
+        ),
+    )
+    parser.add_argument(
+        "--action_reveal_order",
+        default="confidence",
+        choices=["confidence", "coarse_to_fine"],
+        help=(
+            "Phase-2 action reveal ranking. 'confidence' is the MaskGIT order. "
+            "'coarse_to_fine' adds a per-band bonus to the reveal confidence "
+            "so low-frequency FAST tokens (the plan) commit before the "
+            "details: bands split at --action_bands, band j gets "
+            "--action_band_bonus * (n_bands-1-j) nats."
+        ),
+    )
+    parser.add_argument(
+        "--action_band_bonus",
+        default=25.0,
+        type=float,
+        help=(
+            "Per-band bonus in nats for --action_reveal_order coarse_to_fine; "
+            ">~20 makes the order band-sequential, small values a soft preference."
+        ),
+    )
+    parser.add_argument(
+        "--action_bands",
+        default="14,35",
+        type=str,
+        help=(
+            "Comma-separated band boundaries over the 69 action slots for "
+            "--action_reveal_order coarse_to_fine (default 14,35 = the probes' "
+            "coarse/mid/fine bands)."
         ),
     )
     parser.add_argument(
@@ -911,6 +997,13 @@ def parser_args():
     parser.add_argument("--steps", default=64, type=int, help="image steps")
 
     args = parser.parse_args()
+    if args.image_horizon is not None:
+        if not args.dis_i2a_2phase_decoupled:
+            parser.error("--image_horizon requires --dis_i2a_2phase_decoupled")
+        if not 1 <= args.image_horizon <= args.steps:
+            parser.error("--image_horizon must be between 1 and --steps")
+    if args.sequence_seed is not None and not 0 <= args.sequence_seed < 2**32 - args.num_sequences:
+        parser.error("--sequence_seed must keep every sequence seed within uint32")
     dllm_phase1_requested = args.use_dllm_cache_phase1
     dllm_phase2_requested = (
         args.use_dllm_cache_phase2
@@ -965,8 +1058,38 @@ def parser_args():
         parser.error("--remdm_loop_start_step must be >= 0")
     if args.remdm_loop_criterion == "drop" and not remdm_requested:
         parser.error("--remdm_loop_criterion drop requires --remdm_strategy loop")
+    if args.remdm_loop_criterion == "challenger" and not remdm_requested:
+        parser.error("--remdm_loop_criterion challenger requires --remdm_strategy loop")
     if not math.isfinite(args.remdm_drop_delta) or args.remdm_drop_delta < 0:
         parser.error("--remdm_drop_delta must be finite and >= 0")
+    if not math.isfinite(args.remdm_challenger_margin) or args.remdm_challenger_margin < 0:
+        parser.error("--remdm_challenger_margin must be finite and >= 0")
+    if args.remdm_aux_lowconf_k < 0:
+        parser.error("--remdm_aux_lowconf_k must be >= 0")
+    if args.remdm_aux_lowconf_k > 0 and not remdm_requested:
+        parser.error("--remdm_aux_lowconf_k requires --remdm_strategy loop")
+    if args.remdm_min_age < 0:
+        parser.error("--remdm_min_age must be >= 0")
+    try:
+        action_bands = [int(b) for b in args.action_bands.split(",") if b.strip()]
+    except ValueError:
+        parser.error("--action_bands must be comma-separated integers")
+    if args.action_reveal_order != "confidence":
+        if not args.dis_i2a_2phase_decoupled:
+            parser.error("--action_reveal_order requires --dis_i2a_2phase_decoupled")
+        if dllm_requested:
+            parser.error(
+                "--action_reveal_order coarse_to_fine does not support the dLLM "
+                "feature cache (cached steps would skip the band bias)"
+            )
+        if not math.isfinite(args.action_band_bonus) or args.action_band_bonus < 0:
+            parser.error("--action_band_bonus must be finite and >= 0")
+        if (
+            not action_bands
+            or action_bands != sorted(set(action_bands))
+            or not all(0 < b < 69 for b in action_bands)
+        ):
+            parser.error("--action_bands must be strictly increasing integers in (0, 69)")
     if not math.isfinite(args.remdm_temperature) or args.remdm_temperature <= 0.0:
         parser.error("--remdm_temperature must be finite and positive")
     if args.remdm_temperature_end is not None:
@@ -1072,7 +1195,7 @@ def main():
     setup(backend="gloo" if args.no_nccl else "nccl")
     CACHE_ROOT = args.CACHE_ROOT
     from datetime import datetime
-    eval_log_dir = os.path.join(CACHE_ROOT, f'eval_{datetime.now().strftime("%Y%m%d_%H%M")}')
+    eval_log_dir = args.eval_output_dir or os.path.join(CACHE_ROOT, f'eval_{datetime.now().strftime("%Y%m%d_%H%M")}')
     os.makedirs(eval_log_dir, exist_ok=True)
     future_image_root = os.path.join(eval_log_dir, "future_images")
 
@@ -1116,6 +1239,7 @@ def main():
             use_jacobi_generate=args.use_jacobi_generate,
             steps=args.steps,
             use_kv_cache=not args.disable_kv_cache,
+            action_tokenizer=args.action_tokenizer,
         )
     elif args.dis_i2a_2stage:
         model = EmuVLAModel_i_ia_dis_2stage(  # 先去噪图像(64步)，再去噪动作(28步)
@@ -1141,6 +1265,7 @@ def main():
             use_jacobi_generate=args.use_jacobi_generate,
             steps=args.steps,
             image_steps_phase1=args.image_steps_phase1,
+            image_horizon=args.image_horizon,
             action_noise_schedule=args.action_noise_schedule,
             defer_eoa_until_phase2_step=args.defer_eoa_until_phase2_step,
             remdm_strategy=args.remdm_strategy,
@@ -1152,6 +1277,12 @@ def main():
             remdm_loop_start_step=args.remdm_loop_start_step,
             remdm_loop_criterion=args.remdm_loop_criterion,
             remdm_drop_delta=args.remdm_drop_delta,
+            remdm_challenger_margin=args.remdm_challenger_margin,
+            remdm_aux_lowconf_k=args.remdm_aux_lowconf_k,
+            remdm_min_age=args.remdm_min_age,
+            action_reveal_order=args.action_reveal_order,
+            action_band_bonus=args.action_band_bonus,
+            action_bands=args.action_bands,
             action_argmax=args.action_argmax,
             smc_particles=args.smc_particles,
             smc_resample_threshold=args.smc_resample_threshold,
@@ -1199,6 +1330,13 @@ def main():
             use_jacobi_generate=args.use_jacobi_generate
         )
 
+    if args.log_action_validity:
+        from action_validity import install_action_validity_logger
+        install_action_validity_logger(
+            model, Path(eval_log_dir) / f"action_validity_rank{args.rank}.jsonl"
+        )
+    with open(Path(eval_log_dir) / f"run_args_rank{args.rank}.json", "w") as stream:
+        json.dump(vars(args), stream, indent=2)
     sr_path = os.path.join(eval_log_dir, f"success_rate_calvin.txt")
     result_path = os.path.join(
         eval_log_dir, f"results_calvin_rand-{args.rank}.json"
@@ -1243,6 +1381,7 @@ def main():
         calvin_conf_path=args.calvin_conf_path,
         save_gifs=args.save_gifs or args.debug_image,
         sequence_indices=sequence_indices,
+        sequence_seed=args.sequence_seed,
     )
 
     # gather results
@@ -1253,10 +1392,24 @@ def main():
     if sequence_indices is not None:
         keep = {int(i) for i in sequence_indices}
         indexed_sequences = [p for p in indexed_sequences if p[0] in keep]
-    eval_sequences = [
-        seq for _, seq in indexed_sequences[args.rank :: args.world_size]
-    ]
-    print_and_save(results, eval_sequences, result_path, None)
+    rank_indexed_sequences = indexed_sequences[args.rank :: args.world_size]
+    eval_sequences = [seq for _, seq in rank_indexed_sequences]
+    print_and_save(
+        results,
+        eval_sequences,
+        result_path,
+        None,
+        sequence_ids=[idx for idx, _ in rank_indexed_sequences],
+    )
+    # Ranks finish tens of minutes apart (beyond the gloo collective timeout),
+    # so the last rank to save produces the combined summary from the JSONs.
+    if write_overall_success_rate(
+        eval_log_dir, args.world_size, expected_num_sequences=len(indexed_sequences)
+    ):
+        print(
+            "[calvin] wrote overall summary:",
+            os.path.join(eval_log_dir, "success_rate_overall.txt"),
+        )
     
     if len(model.inference_time) > 0:
         speed_mean = float(np.mean(model.inference_time))
@@ -1317,6 +1470,7 @@ def main():
         speed_info.update({
             "steps": int(model.steps),
             "image_steps_phase1": int(model.image_steps_phase1),
+            "image_horizon": int(model.image_horizon),
             "action_noise_schedule": str(model.action_noise_schedule),
             "defer_eoa_until_phase2_step": int(
                 model.defer_eoa_until_phase2_step
@@ -1339,6 +1493,12 @@ def main():
             "remdm_loop_start_step": int(model.remdm_loop_start_step),
             "remdm_loop_criterion": str(model.remdm_loop_criterion),
             "remdm_drop_delta": float(model.remdm_drop_delta),
+            "remdm_challenger_margin": float(model.remdm_challenger_margin),
+            "remdm_aux_lowconf_k": int(model.remdm_aux_lowconf_k),
+            "remdm_min_age": int(model.remdm_min_age),
+            "action_reveal_order": str(model.action_reveal_order),
+            "action_band_bonus": float(model.action_band_bonus),
+            "action_bands": list(model.action_bands),
             "action_argmax": bool(model.action_argmax),
             "remdm_remasks": int(model.remdm_remasks),
             "remdm_unmasks": int(model.remdm_unmasks),
